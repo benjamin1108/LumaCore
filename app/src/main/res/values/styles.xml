@@ -1,4 +1,10 @@
 <resources>
-    <string name="app_name">LumaCore</string>
-    <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar" />
+    <string name="app_name">流光 Luma</string>
+    <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:colorBackground">@android:color/black</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowContentOverlay">@null</item>
+    </style>
 </resources>
