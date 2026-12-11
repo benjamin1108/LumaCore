@@ -48,8 +48,9 @@ public final class MediaTitleParser {
 
     private static final Pattern LEADING_AD_BRACKETS =
             Pattern.compile("^(\\s*[\\[【(（][^\\]】)）]{2,40}[\\]】)）]\\s*)+");
+    private static final Pattern LIST_NUMBER = Pattern.compile("^0[0-9]{1,2}\\.\\s+(?=\\p{L})");
     private static final Pattern EXT_PATTERN =
-            Pattern.compile("(?i)\\.(mkv|mp4|mov|avi|ts|m2ts|webm|m4v|iso|flv|rmvb|wmv|srt|ass|ssa|vtt)$");
+            Pattern.compile("(?i)\\.(mkv|mp4|mov|avi|ts|mts|m2ts|webm|m4v|iso|flv|rmvb|wmv|srt|ass|ssa|vtt)$");
     private static final Pattern SXXEXX =
             Pattern.compile("(?i)(?:^|[.\\s_\\-\\[\\(])S(\\d{1,2})\\s*[._\\-]?\\s*E(\\d{1,3})(?:$|[.\\s_\\-\\]\\)])");
     private static final Pattern EP_ONLY =
@@ -57,7 +58,7 @@ public final class MediaTitleParser {
     private static final Pattern CN_EP =
             Pattern.compile("第\\s*(\\d{1,4})\\s*[集话期章节回]");
     private static final Pattern YEAR_PATTERN =
-            Pattern.compile("(?:^|[.\\s_\\-\\[\\(])((?:19[5-9]\\d|20[0-3]\\d))(?:$|[.\\s_\\-\\]\\)])");
+            Pattern.compile("(?:^|[.\\s_\\-\\[\\(（【])((?:18(?:8[89]|9\\d)|19\\d{2}|20[0-3]\\d))(?=$|[.\\s_\\-\\]\\)）】])");
     private static final Pattern TECH_CUTOFF =
             Pattern.compile("(?i)(?:^|[.\\s_\\-\\[\\(])("
                     + "2160p|1080p|720p|480p|4k|8k|uhd|fhd|"
@@ -82,6 +83,7 @@ public final class MediaTitleParser {
         String working = raw.trim();
         working = EXT_PATTERN.matcher(working).replaceFirst("");
         working = LEADING_AD_BRACKETS.matcher(working).replaceFirst("");
+        working = LIST_NUMBER.matcher(working).replaceFirst("");
 
         int season = 0;
         int episode = 0;
@@ -110,20 +112,23 @@ public final class MediaTitleParser {
             }
         }
 
-        String year = "";
-        Matcher mYear = YEAR_PATTERN.matcher(working);
-        while (mYear.find()) {
-            if (mYear.start() > 1) {
-                year = mYear.group(1);
-                earliestCut = Math.min(earliestCut, mYear.start());
-                break;
-            }
-        }
-
         Matcher mTech = TECH_CUTOFF.matcher(working);
-        if (mTech.find() && mTech.start() > 1) {
+        if (mTech.find() && mTech.start() > 0) {
             earliestCut = Math.min(earliestCut, mTech.start());
         }
+
+        // A year can also be part of the film's actual title, e.g. "Wonder Woman 1984 (2020)".
+        // Prefer the last release year ahead of technical tags, retaining earlier title numbers.
+        String year = "";
+        int yearCut = earliestCut;
+        Matcher mYear = YEAR_PATTERN.matcher(working);
+        while (mYear.find()) {
+            if (mYear.start() > 0 && (year.isEmpty() || mYear.start() < earliestCut)) {
+                year = mYear.group(1);
+                yearCut = Math.min(earliestCut, mYear.start());
+            }
+        }
+        earliestCut = yearCut;
 
         String core = working.substring(0, earliestCut)
                 .replace('.', ' ')

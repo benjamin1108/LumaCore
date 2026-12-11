@@ -8,7 +8,15 @@ public final class AndroidChecks {
     public static void main(String[] args) {
         try {
             FolderMediaChecks.main(args);
+            AudioTrackChecks.run();
             BrowserEntryChecks.main(args);
+            PosterMetadataChecks.main(args);
+            PosterSubtitleMatcherChecks.main(args);
+            PosterWallTitleChecks.run();
+            PosterLibraryChecks.run(args[0]);
+            BluRayPlaylistChecks.main(new String[0]);
+            DiscImageChecks.main(new String[0]);
+            DiscTransportChecks.run(args[0]);
             QuarkFolderChecks.main(args);
             SubtitleSearchChecks.main(args);
             SidecarSubtitleChecks.run();

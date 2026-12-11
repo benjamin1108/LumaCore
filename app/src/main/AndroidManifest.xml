@@ -39,6 +39,11 @@
         </activity>
 
         <activity
+            android:name=".PosterSettingsActivity"
+            android:exported="false"
+            android:screenOrientation="landscape" />
+
+        <activity
             android:name=".BrowserActivity"
             android:exported="false"
             android:screenOrientation="landscape"

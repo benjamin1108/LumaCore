@@ -180,6 +180,9 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private float currentSpeed = 1.0f;
     private boolean pcmOnlyPlayer, stretchableOutput;
     private TrackSelectionOverride nativeAudioOverride;
+    private String audioFileKey = "", originalLanguage = "";
+    private JSONObject rememberedAudio;
+    private boolean languageRequested;
     private int currentAspectMode = 0;
     private float naturalVideoAspect = 16f / 9f;
     private String liveVideoSpec = "";
@@ -437,7 +440,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         btnRetry.setVisibility(View.GONE);
         btnRetry.setOnClickListener(v -> {
             releasePlayer();
-            if (isCloudDrive() && !TextUtils.isEmpty(fileId)) {
+            if (isCloudDrive() && !DiscPlayback.isDisc(Uri.parse(mediaUriString)) && !TextUtils.isEmpty(fileId)) {
                 retriedExpiredUrl = true;
                 resolveAndStartCloudEpisode();
             } else {
@@ -1080,6 +1083,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         updateEpisodeTransportVisibility();
 
         initializeSubtitleMemory();
+        initializeAudioMemory();
         if (castMode) {
             CastSession.get().attach(this, mediaUriString);
         }
@@ -1088,7 +1092,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             resolveAndStartCloudEpisode();
         } else {
             startExoPlayerWithCurrentUri();
-            if (CoreBridge.DRIVE_XUNLEI.equals(driveId) && !TextUtils.isEmpty(fileId)) {
+            if (CoreBridge.DRIVE_XUNLEI.equals(driveId) && !DiscPlayback.isDisc(data) && !TextUtils.isEmpty(fileId)) {
                 prefetchXunleiVariantsQuietly();
             }
         }
@@ -1204,6 +1208,11 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 nativeAudioOverride = null;
             }
             player.setTrackSelectionParameters(tracks.build());
+        } else {
+            String preferred = rememberedAudio == null ? "" : rememberedAudio.optString("language");
+            if (preferred.isEmpty()) preferred = AudioTracks.baseLanguage(originalLanguage);
+            if (!preferred.isEmpty()) player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                    .setPreferredAudioLanguage(preferred).build());
         }
         final ExoPlayer started = player;
         started.addAnalyticsListener(new AnalyticsListener() {
@@ -1282,6 +1291,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
             @Override
             public void onTracksChanged(@NonNull Tracks tracks) {
+                if (started != player) return;
+                applyAudioChoice(started, tracks);
                 extractLiveTrackSpecs();
                 ensureSpeedAudio(started, tracks);
                 if (subtitleChoiceStarted && (waitingForEmbeddedChoice || reapplyEmbeddedChoice)) {
@@ -1308,7 +1319,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                     }
                 }
                 // Automatic expired cloud CDN link recovery!
-                if (isCloudDrive() && !TextUtils.isEmpty(fileId) && !retriedExpiredUrl) {
+                if (isCloudDrive() && !DiscPlayback.isDisc(uri) && !TextUtils.isEmpty(fileId) && !retriedExpiredUrl) {
                     retriedExpiredUrl = true;
                     showLoadingOverlay("云盘直链已过期，正在自动重新签发高速直链…");
                     resolveAndStartCloudEpisode();
@@ -1319,6 +1330,27 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         };
         player.addListener(playerListener);
 
+        if (DiscPlayback.isDisc(uri)) {
+            showLoadingOverlay("正在读取蓝光正片播放列表…");
+            String mode = driveId, id = fileId;
+            LumaApp.runIo(() -> {
+                try {
+                    String manifest = PosterLibrary.discManifest(this, mode, id);
+                    androidx.media3.exoplayer.source.MediaSource movie = DiscPlayback.source(getApplicationContext(), mode, manifest, uri);
+                    LumaApp.runMain(() -> {
+                        if (player != started) return;
+                        started.setMediaSource(movie, Math.max(0L, pendingStartPositionMs));
+                        started.prepare();
+                        started.setPlayWhenReady(playWhenReady && (!activityPaused || castMode));
+                    });
+                } catch (Exception e) {
+                    LumaApp.runMain(() -> {
+                        if (player == started) showPlaybackError("无法读取蓝光正片：" + e.getMessage());
+                    });
+                }
+            });
+            return;
+        }
         player.setMediaItem(MediaItem.fromUri(uri), Math.max(0L, pendingStartPositionMs));
         player.prepare();
         player.setPlayWhenReady(playWhenReady && (!activityPaused || castMode));
@@ -1449,6 +1481,9 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             currentMediaIntent.putExtra("fileId", fileId);
             currentMediaIntent.putExtra("fileSpace", fileSpace);
             currentMediaIntent.removeExtra("subtitleGcid");
+            currentMediaIntent.removeExtra("originalLanguage");
+            currentMediaIntent.removeExtra("tmdbId");
+            currentMediaIntent.removeExtra("tmdbSeries");
             FolderMediaHelper.applyEpisodeSubtitles(currentMediaIntent, targetIdx);
             readExternalSubtitles(currentMediaIntent);
             currentMediaIntent.putExtra(FolderMediaHelper.EXTRA_PLAYLIST_INDEX, playlistIndex);
@@ -1462,6 +1497,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         refreshHeaderMetadata();
         updateEpisodeTransportVisibility();
         initializeSubtitleMemory();
+        initializeAudioMemory();
         if (drawerVisible) renderDrawerBody(false);
 
         if (TextUtils.isEmpty(mediaUriString) && isCloudDrive() && !TextUtils.isEmpty(fileId)) {
@@ -1614,6 +1650,46 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         subtitlesDisabled = rememberedSubtitle != null && SubtitleMemory.OFF.equals(rememberedSubtitle.optString("type"));
         waitingForEmbeddedChoice = rememberedSubtitle != null && SubtitleMemory.EMBEDDED.equals(rememberedSubtitle.optString("type"));
         subtitleOffsetMs = 0;
+    }
+
+    private void initializeAudioMemory() {
+        String scope = isCloudDrive() ? PosterLibrary.account(this, driveId) : "";
+        audioFileKey = subtitleMovieKey.isEmpty() || isCloudDrive() && scope.isEmpty() ? ""
+                : SubtitleMemory.digest(scope + "/" + subtitleMovieKey);
+        String saved = getSharedPreferences("audio-tracks", MODE_PRIVATE).getString(audioFileKey, null);
+        try { rememberedAudio = saved == null ? null : new JSONObject(saved); }
+        catch (org.json.JSONException invalid) { rememberedAudio = null; }
+        originalLanguage = currentMediaIntent.getStringExtra("originalLanguage");
+        if (originalLanguage == null) originalLanguage = "";
+        languageRequested = false;
+    }
+
+    private void applyAudioChoice(ExoPlayer started, Tracks tracks) {
+        if (pcmOnlyPlayer && nativeAudioOverride != null) return;
+        if (originalLanguage.isEmpty() && !languageRequested && !castMode && AudioTracks.needsOriginalLanguage(tracks, rememberedAudio)) {
+            languageRequested = true;
+            int gen = mediaSessionGen.get();
+            int id = currentMediaIntent.getIntExtra("tmdbId", 0);
+            boolean tv = currentMediaIntent.getBooleanExtra("tmdbSeries", false);
+            String drive = driveId, file = fileId, space = fileSpace, uri = mediaUriString, title = rawTitle;
+            LumaApp.runIo(() -> {
+                try {
+                    String language = PosterMetadata.playbackLanguage(getApplicationContext(), id, tv, drive, file, space, uri, title);
+                    if (language.isEmpty()) return;
+                    LumaApp.runMain(() -> {
+                        if (gen != mediaSessionGen.get() || isDestroyed() || isFinishing()) return;
+                        originalLanguage = language;
+                        if (player != null) applyAudioChoice(player, player.getCurrentTracks());
+                    });
+                } catch (Exception unavailable) { /* Use the file's own track flags when metadata is offline. */ }
+            });
+        }
+        TrackSelectionOverride choice = AudioTracks.choose(tracks, rememberedAudio, originalLanguage);
+        if (choice == null || choice.equals(started.getTrackSelectionParameters().overrides.get(choice.mediaTrackGroup))) return;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (choice.mediaTrackGroup.equals(group.getMediaTrackGroup()) && group.isTrackSelected(choice.trackIndices.get(0))) return;
+        }
+        started.setTrackSelectionParameters(started.getTrackSelectionParameters().buildUpon().setOverrideForType(choice).build());
     }
 
     private void rememberSubtitle(JSONObject choice) {
@@ -2603,6 +2679,9 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             TvFocusFrame r = createDrawerOptionRow(a.label, a.detail, a.selected, () -> {
                 if (player == null) return;
                 nativeAudioOverride = null;
+                rememberedAudio = AudioTracks.remember(a.group, a.trackIndex);
+                if (!audioFileKey.isEmpty()) getSharedPreferences("audio-tracks", MODE_PRIVATE).edit()
+                        .putString(audioFileKey, rememberedAudio.toString()).apply();
                 player.setTrackSelectionParameters(
                         player.getTrackSelectionParameters()
                                 .buildUpon()

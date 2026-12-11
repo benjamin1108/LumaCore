@@ -53,7 +53,21 @@ public final class QuarkFolderChecks {
         check(!QuarkDrive.parsePage(page(3, -1, true), 2).hasMore, "missing total terminal page");
         QuarkDrive.Page filtered = QuarkDrive.parsePage(page(50, 51, false), 1);
         check(filtered.entries.isEmpty() && filtered.hasMore, "invalid entries precede good page");
-        check(!QuarkDrive.parsePage(page(0, 150, true), 2).hasMore, "empty server page terminates");
+        QuarkDrive.Page incomplete = QuarkDrive.parsePage(page(0, 150, true), 2);
+        check(!incomplete.hasMore && incomplete.incomplete, "an unexpectedly empty page ends browsing but cannot authorize deletion");
+        JSONObject dated = page(2, 2, true);
+        JSONArray items = dated.getJSONObject("data").getJSONArray("list");
+        items.getJSONObject(0).put("created_at", 1700000000L).put("updated_at", 1800000000L);
+        items.getJSONObject(1).put("trashed", true);
+        QuarkDrive.Page active = QuarkDrive.parsePage(dated, 1);
+        check(active.entries.size() == 1 && active.entries.get(0).addedAt == 1700000000000L,
+                "use the creation timestamp and exclude a trashed entry");
+        check(XunleiCatalog.timestamp("2025-01-02T08:00:00.123456+08:00") == 1735776000123L
+                && XunleiCatalog.timestamp(1735776000123L) == 1735776000123L, "provider dates normalize to epoch milliseconds");
+        check(XunleiCatalog.creationTime(new JSONObject().put("createdTime", 1735776000L)) == 1735776000000L
+                && XunleiCatalog.creationTime(new JSONObject().put("created_time", "2025-01-02T08:00:00.123+08:00")
+                        .put("modified_time", "2026-01-02T08:00:00+08:00")) == 1735776000123L,
+                "Xunlei folder and file creation dates preserve the source date across encodings");
         try {
             QuarkDrive.parsePage(new JSONObject(), 1);
             throw new AssertionError("invalid directory silently empty");

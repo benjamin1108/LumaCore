@@ -238,13 +238,17 @@ final class WatchArtwork {
     }
 
     static void trim(File directory) {
+        trim(directory, MAX_COUNT, MAX_BYTES);
+    }
+
+    static void trim(File directory, int maxCount, long maxBytes) {
         File[] files = directory.listFiles((dir, name) -> name.endsWith(".jpg"));
         if (files == null) return;
         Arrays.sort(files, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
         long bytes = 0;
         for (int i = 0; i < files.length; i++) {
             bytes += files[i].length();
-            if (i >= MAX_COUNT || bytes > MAX_BYTES) files[i].delete();
+            if (i >= maxCount || bytes > maxBytes) files[i].delete();
         }
     }
 }

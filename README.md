@@ -2,6 +2,22 @@
 
 Production-grade Android TV cloud-drive & 4K home-theater player powered by **LumaCore** — featuring native **Xunlei Drive (迅雷云盘)** & **Quark Cloud Drive (夸克网盘)** direct 4K streaming, 6-thread parallel HTTP Range acceleration, zero-reload real-time subtitles, DLNA/UPnP cast receiving, and a live-switchable **Tri-Theme 10-foot UI**.
 
+## 海报墙
+
+打开流光即可浏览已登录的迅雷、夸克，以及电视允许访问的本机视频、授权文件夹和收藏串流。应用每次启动或从后台回到前台都会核对片源。海报墙的「同步状态」可查看进度，也可通过「设置 → 同步片库 → 立即同步」手动更新。一个来源完整扫描成功后，会从海报墙移除已删除的片源，同一作品的其他版本仍可播放。
+
+海报墙默认按「最近添加」排列，新增版本或剧集也会将对应作品排到前面。「目录」可以切换按新增时间或名称排序，目录排在文件前面。迅雷、夸克使用网盘创建时间，本机媒体库使用入库时间。授权目录使用存储提供方返回的修改时间；海报墙在来源没有提供时间时保留首次收录时间。
+
+同一作品共用一张海报。详情中的「切换版本」列出来源、原文件名、大小和文件名标注的影音规格。剧集按季、集组织。默认优先选择高规格版本，有观看记录时优先恢复看过的版本。
+
+播放器按文件记住手动选择的音轨。首次播放多音轨影片时，会优先选取与作品原始语言相符的正片音轨。缺少影片资料时，使用文件标注的原声、主音轨或默认轨。
+
+海报墙会跳过样片、预告片、花絮和明确的推广片。同一目录里带相同站点标记、只有连续编号的成组短片也会隐藏。上述文件仍可从「目录」打开。未匹配到 TMDB 的正片可以在海报墙上选择并手动匹配。
+
+文件名不足以区分同名作品时，海报墙会结合相关发行目录、地区译名、上映年份和可取得的片长核对 TMDB。迅雷片源还会按文件 GCID 查询字幕，从字幕文件名提取片名和季集线索。剧集会核对收录的季集范围。证据仍有冲突时，保留文件供手动匹配。手动指定的 TMDB 编号优先。
+
+在「设置 → 海报与影片资料」输入自己的 TMDB API Read Access Token，即可匹配中文资料、海报、背景图、演职员和电影合集。电影与剧集分别匹配，翻拍片按年份区分；匹配到相同 TMDB 作品的不同片名会自动合并。详情中的「匹配」支持按 TMDB 编号校正。Fanart.tv 个人密钥或项目密钥可补充艺术素材，OMDb 密钥可补充评分。资料与图片主机可独立设置 HTTPS 镜像。凭据通过电视的 Android Keystore 加密保存。
+
 ## Tri-Theme 10-Foot Design System (`dev.luma.tv.ui`)
 
 Switch instantaneously at runtime from the top bar (`主题` pill) or **Settings › Visual Theme** with zero restart flicker:
@@ -12,7 +28,7 @@ Switch instantaneously at runtime from the top bar (`主题` pill) or **Settings
 
 ## Application Screens (`dev.luma.tv`)
 
-- **`MainActivity`** — Home showcase with one-click resume, encrypted cross-source **Continue Watching** deck, **Cloud / Local & USB / Network Stream / DLNA Cast** hubs, filterable Watch History, and Live Tri-Theme & Engine Settings.
+- **`MainActivity`** — Cross-source poster wall, secondary directory browser entry, filterable watch history and tri-theme settings.
 - **`BrowserActivity`** — Dual-pane Series Detail & infinite-paginated Directory Browser across Xunlei, Quark, Local Storage, USB OTG volumes, and SAF Document Trees, with automatic sibling `.srt/.ass/.vtt` matching and natural episode sorting.
 - **`AuthActivity`** — Native Xunlei OAuth2 device-code QR + password login and Quark CAS QR login with live 3-step polling status and countdown refresh.
 - **`PlaybackActivity`** — Hardware `SurfaceView` 4K HDR/DV player with live 6-thread throughput HUD, automatic expired-CDN link re-signing, dual embedded + zero-reload sidecar/cloud/online subtitle engine (`±0.1s` / `±0.5s` real-time sync offset preview), multi-audio & multi-variant switching, and episode auto-next queue.

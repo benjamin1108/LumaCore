@@ -31,7 +31,7 @@ import okhttp3.HttpUrl;
  */
 public final class TvDialogs {
     public static final int NO_SELECTION = -1;
-    private enum InputKind { DEFAULT, STREAM, SUBTITLE_QUERY }
+    private enum InputKind { DEFAULT, STREAM, SUBTITLE_QUERY, SECRET }
 
     public interface OptionCallback {
         void onSelect(int index);
@@ -190,6 +190,10 @@ public final class TvDialogs {
                 null, null, false, "搜索", callback, InputKind.SUBTITLE_QUERY);
     }
 
+    public static void showSecretInput(Activity activity, String title, String hint, String current, DualInputCallback callback) {
+        showDualInput(activity, null, title, hint, current, null, null, false, "保存", callback, InputKind.SECRET);
+    }
+
     private static void showDualInput(
             Activity activity, String kicker, String title, String hintFirst, String initialFirst,
             String hintSecond, String initialSecond, boolean passwordSecond, String confirmLabel,
@@ -224,7 +228,13 @@ public final class TvDialogs {
         tvTitle.setPadding(0, 0, 0, LumaTheme.px(activity, 24));
         card.addView(tvTitle);
 
-        EditText input1 = createStyledInput(activity, t, hintFirst, initialFirst, false);
+        EditText input1 = createStyledInput(activity, t, hintFirst, initialFirst, kind == InputKind.SECRET);
+        if (kind == InputKind.SECRET) {
+            input1.setSelectAllOnFocus(true);
+            input1.setSaveEnabled(false);
+            input1.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            if (dialog.getWindow() != null) dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
         if (kind == InputKind.STREAM) {
             input1.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -288,7 +298,7 @@ public final class TvDialogs {
         });
         actions.addView(btnOk, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(activity, 68)));
-        if (kind == InputKind.SUBTITLE_QUERY) {
+        if (kind == InputKind.SUBTITLE_QUERY || kind == InputKind.SECRET) {
             btnOk.setId(View.generateViewId());
             input1.setNextFocusDownId(btnOk.getId());
             input1.setOnEditorActionListener((v, action, event) -> {
@@ -305,7 +315,7 @@ public final class TvDialogs {
         }
 
         card.addView(actions);
-        if (kind == InputKind.SUBTITLE_QUERY) {
+        if (kind == InputKind.SUBTITLE_QUERY || kind == InputKind.SECRET) {
             // Floating TV keyboards cover the lower half without resizing the dialog window.
             FrameLayout.LayoutParams box = (FrameLayout.LayoutParams) card.getLayoutParams();
             box.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;

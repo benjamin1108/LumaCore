@@ -160,7 +160,19 @@ public final class SubtitleSearch {
     }
 
     public static List<Hit> search(String title, String gcid, long durationMs) throws IOException {
-        HttpUrl query = buildQuery(title, gcid, durationMs);
+        return search(buildQuery(title, gcid, durationMs));
+    }
+
+    public static List<String> namesByGcid(String gcid) throws IOException {
+        if (validGcid(gcid).isEmpty()) return Collections.emptyList();
+        // Supplying a title would also return text-search results unrelated to this particular file.
+        List<Hit> matches = search(HttpUrl.get(SEARCH).newBuilder().addQueryParameter("gcid", gcid).build());
+        List<String> names = new ArrayList<>(matches.size());
+        for (Hit hit : matches) names.add(hit.name);
+        return names;
+    }
+
+    private static List<Hit> search(HttpUrl query) throws IOException {
         byte[] json = fetch(query, 2 * 1024 * 1024);
         try {
             return parseHits(new JSONObject(new String(json, StandardCharsets.UTF_8)));

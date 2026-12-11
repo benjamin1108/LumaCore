@@ -168,6 +168,8 @@ public final class SubtitleSearchChecks {
         checkRecommendations();
         checkAutomaticCandidates();
         String id = "abcdef0123456789abcdef0123456789abcdef01";
+        check(SubtitleSearch.namesByGcid("").isEmpty() && SubtitleSearch.namesByGcid(id.substring(0, 32)).isEmpty(),
+                "missing fingerprint or 32-digit MD5 does not trigger title-based subtitle lookup");
         HttpUrl matched = SubtitleSearch.buildQuery(" 片名 & S01E01 ", id, 10999);
         check("片名 & S01E01".equals(matched.queryParameter("name")), "original search text and escaping");
         check(id.equals(matched.queryParameter("gcid")) && "10".equals(matched.queryParameter("duration")),

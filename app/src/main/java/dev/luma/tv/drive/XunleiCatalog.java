@@ -42,16 +42,18 @@ public final class XunleiCatalog {
     }
 
     public static final class Entry {
-        public final String id, name, space;
+        public final String id, name, space, thumbnail;
         public final boolean directory;
-        public final long size;
+        public final long size, addedAt;
 
-        private Entry(String id, String name, boolean directory, String space, long size) {
+        private Entry(String id, String name, boolean directory, String space, long size, String thumbnail, long addedAt) {
             this.id = id;
             this.name = name;
             this.directory = directory;
             this.space = space;
             this.size = size;
+            this.thumbnail = thumbnail;
+            this.addedAt = addedAt;
         }
     }
 
@@ -106,11 +108,12 @@ public final class XunleiCatalog {
                 .addQueryParameter("usage", "DISPLAY");
         if (!pageToken.isEmpty()) url.addQueryParameter("page_token", pageToken);
         JSONObject reply = get(url.build());
-        JSONArray files = array(reply, "files");
+        JSONArray files = reply.optJSONArray("files");
+        if (files == null) throw new IOException("迅雷未返回完整的目录列表");
         List<Entry> entries = new ArrayList<>();
         for (int i = 0; i < files.length(); i++) {
             JSONObject row = files.optJSONObject(i);
-            if (row == null) continue;
+            if (row == null || trashed(row)) continue;
             String id = string(row, "id", "id");
             String name = string(row, "name", "name");
             String kind = row.isNull("kind") ? "" : row.optString("kind");
@@ -118,7 +121,8 @@ public final class XunleiCatalog {
             if (validId(id) && !name.trim().isEmpty()
                     && (kind.isEmpty() || directory || "drive#file".equalsIgnoreCase(kind))) {
                 long size = parseSize(row.opt("size"));
-                entries.add(new Entry(id, name, directory, string(row, "space", "space"), size));
+                entries.add(new Entry(id, name, directory, string(row, "space", "space"), size,
+                        string(row, "thumbnail_link", "thumbnailLink"), creationTime(row)));
             }
         }
         String next = string(reply, "next_page_token", "nextPageToken");
@@ -134,19 +138,8 @@ public final class XunleiCatalog {
     }
 
     public List<Variant> variants(String fileId, String space) throws IOException {
-        if (!validId(fileId)) throw new IOException("影片标识无效。");
-        String fileSpace = space == null ? "" : space;
-        if (fileSpace.length() > 1024 || hasControl(fileSpace)) throw new IOException("影片空间标识无效。");
-        HttpUrl detail = endpoint.newBuilder().addPathSegment(fileId)
-                .addQueryParameter("space", fileSpace)
-                .addQueryParameter("usage", "PLAY")
-                .build();
-        JSONObject file = get(detail);
+        JSONObject file = fileDetails(fileId, space, "PLAY");
         if ("drive#folder".equalsIgnoreCase(string(file, "kind", "kind"))) return Collections.emptyList();
-        String returnedId = string(file, "id", "id");
-        if (!returnedId.isEmpty() && !fileId.equals(returnedId)) {
-            throw new IOException("网盘返回的影片标识不匹配。");
-        }
         String subtitleGcid = SubtitleSearch.validGcid(string(file, "hash", "hash"));
         JSONArray media = array(file, "medias");
         List<Variant> result = new ArrayList<>();
@@ -171,6 +164,52 @@ public final class XunleiCatalog {
         return Collections.unmodifiableList(result);
     }
 
+    /** Disc metadata and image extents require the stored file's exact bytes. */
+    public String originalFileUrl(String fileId, String space) throws IOException {
+        JSONObject file = fileDetails(fileId, space, "FETCH");
+        String url = string(file, "web_content_link", "webContentLink");
+        if (!validMediaUrl(url)) {
+            file = fileDetails(fileId, space, "PLAY");
+            url = string(file, "web_content_link", "webContentLink");
+        }
+        if (!validMediaUrl(url)) throw new IOException("迅雷未提供此光盘文件的原始下载地址");
+        return url;
+    }
+
+    /** Reads the subtitle service's content identifier without requesting a playback link. */
+    public String subtitleGcid(String fileId, String space) throws IOException {
+        return mediaIdentity(fileId, space).gcid;
+    }
+
+    public static final class MediaIdentity {
+        public final String gcid;
+        public final long durationSeconds;
+        private MediaIdentity(String gcid, long durationSeconds) { this.gcid = gcid; this.durationSeconds = durationSeconds; }
+    }
+
+    public MediaIdentity mediaIdentity(String fileId, String space) throws IOException {
+        JSONObject file = fileDetails(fileId, space, "DISPLAY");
+        if ("drive#folder".equalsIgnoreCase(string(file, "kind", "kind"))) return new MediaIdentity("",0);
+        long duration = file.optLong("duration");
+        for (String key : new String[]{"media_info", "video_info", "params", "metadata"}) {
+            JSONObject info = file.optJSONObject(key);
+            if (duration <= 0 && info != null) duration = info.optLong("duration");
+        }
+        return new MediaIdentity(SubtitleSearch.validGcid(file.optString("hash")), Math.max(0, duration));
+    }
+
+    private JSONObject fileDetails(String fileId, String space, String usage) throws IOException {
+        if (!validId(fileId)) throw new IOException("影片标识无效。");
+        String fileSpace = space == null ? "" : space;
+        if (fileSpace.length() > 1024 || hasControl(fileSpace)) throw new IOException("影片空间标识无效。");
+        JSONObject file = get(endpoint.newBuilder().addPathSegment(fileId)
+                .addQueryParameter("space", fileSpace).addQueryParameter("usage", usage).build());
+        if (trashed(file)) throw new IOException("此文件已从迅雷云盘移除");
+        String returnedId = string(file, "id", "id");
+        if (!returnedId.isEmpty() && !fileId.equals(returnedId)) throw new IOException("网盘返回的影片标识不匹配。");
+        return file;
+    }
+
     private JSONObject get(HttpUrl url) throws IOException {
         Request request = new Request.Builder().url(url)
                 .header("Accept", "application/json").header("Cache-Control", "no-store").build();
@@ -178,7 +217,7 @@ public final class XunleiCatalog {
         try {
             response = client.newCall(request).execute();
         } catch (IOException e) {
-            throw new IOException("无法连接网盘目录服务。");
+            throw new IOException("无法连接网盘目录服务。", e);
         }
         try (Response closed = response) {
             int code = closed.code();
@@ -218,6 +257,15 @@ public final class XunleiCatalog {
 
     private static boolean flag(JSONObject object, String key, String alternate) {
         return object.optBoolean(object.has(key) ? key : alternate, false);
+    }
+
+    private static boolean trashed(JSONObject file) {
+        return file.optBoolean("trashed") || file.optInt("trashed") == 1;
+    }
+
+    static long creationTime(JSONObject file) {
+        long created = timestamp(file.opt("created_time"));
+        return created > 0 ? created : timestamp(file.opt("createdTime"));
     }
 
     private static long parseSize(Object raw) {
@@ -267,23 +315,28 @@ public final class XunleiCatalog {
     // The protocol uses a timestamp string. Some adapters serialize a Unix time instead.
     private static boolean current(Object expiry, long now) {
         if (expiry == null || expiry == JSONObject.NULL || "".equals(expiry)) return true;
-        String value = expiry.toString().trim();
-        if (value.length() > 48) return false;
+        return timestamp(expiry) > now;
+    }
+
+    static long timestamp(Object raw) {
+        if (raw == null || raw == JSONObject.NULL) return 0;
+        String value = raw.toString().trim();
+        if (value.length() > 48) return 0;
         if (value.matches("[0-9]{1,13}")) {
             long timestamp = Long.parseLong(value);
-            return (value.length() <= 10 ? timestamp * 1000L : timestamp) > now;
+            return value.length() <= 10 ? timestamp * 1000L : timestamp;
         }
         Matcher parts = DATE.matcher(value);
-        if (!parts.matches()) return false;
+        if (!parts.matches()) return 0;
         String fraction = parts.group(2) == null ? "" : parts.group(2);
         String zone = "Z".equals(parts.group(3)) ? "+0000" : parts.group(3).replace(":", "");
         String normalized = parts.group(1) + "." + (fraction + "000").substring(0, 3) + zone;
         SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US);
         format.setLenient(false);
         try {
-            return format.parse(normalized).getTime() > now;
+            return format.parse(normalized).getTime();
         } catch (ParseException e) {
-            return false;
+            return 0;
         }
     }
 }

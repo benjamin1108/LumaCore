@@ -1,6 +1,8 @@
 package dev.luma.tv;
 
 import android.app.Application;
+import android.app.Activity;
+import android.os.Bundle;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Handler;
@@ -27,6 +29,22 @@ public final class LumaApp extends Application {
     public void onCreate() {
         super.onCreate();
         TvNotice.install(this);
+        registerActivityLifecycleCallbacks(new ActivityLifecycleCallbacks() {
+            private int visible;
+            private boolean reconfiguring;
+            @Override public void onActivityStarted(Activity activity) {
+                if (visible++ == 0 && !reconfiguring) PosterAutoSync.sync(LumaApp.this, true);
+                reconfiguring = false;
+            }
+            @Override public void onActivityStopped(Activity activity) {
+                if (--visible == 0) reconfiguring = activity.isChangingConfigurations();
+            }
+            @Override public void onActivityCreated(Activity activity, Bundle state) {}
+            @Override public void onActivityResumed(Activity activity) {}
+            @Override public void onActivityPaused(Activity activity) {}
+            @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
+            @Override public void onActivityDestroyed(Activity activity) {}
+        });
         CastService.setLauncher((context, media) -> {
             if (media == null || TextUtils.isEmpty(media.uri)) return;
             Intent i = new Intent(context, PlaybackActivity.class);

@@ -94,9 +94,15 @@ public final class XunleiAuth {
         public final String userId;
         public final String displayName;
         public final String captchaToken;
+        public final String libraryScope;
 
         public Session(String deviceId, String tokenType, String accessToken, String refreshToken,
                        String userId, String displayName, String captchaToken) {
+            this(deviceId, tokenType, accessToken, refreshToken, userId, displayName, captchaToken, "");
+        }
+
+        private Session(String deviceId, String tokenType, String accessToken, String refreshToken,
+                        String userId, String displayName, String captchaToken, String scope) {
             this.deviceId = deviceId;
             this.tokenType = (tokenType == null || tokenType.isEmpty()) ? "Bearer" : tokenType;
             this.accessToken = accessToken == null ? "" : accessToken;
@@ -104,6 +110,9 @@ public final class XunleiAuth {
             this.userId = userId == null ? "" : userId;
             this.displayName = displayName == null ? "" : displayName;
             this.captchaToken = captchaToken == null ? "" : captchaToken;
+            String seed = this.refreshToken.isEmpty() ? this.accessToken : this.refreshToken;
+            this.libraryScope = !scope.isEmpty() ? scope : !this.userId.isEmpty() ? "uid-" + this.userId
+                    : java.util.UUID.nameUUIDFromBytes(seed.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
         }
 
         public String authorizationHeader() {
@@ -111,7 +120,7 @@ public final class XunleiAuth {
         }
 
         Session withCaptcha(String nextCaptcha) {
-            return new Session(deviceId, tokenType, accessToken, refreshToken, userId, displayName, nextCaptcha);
+            return new Session(deviceId, tokenType, accessToken, refreshToken, userId, displayName, nextCaptcha, libraryScope);
         }
 
         Session withTokens(String nextType, String nextAccess, String nextRefresh, String nextUserId) {
@@ -122,7 +131,7 @@ public final class XunleiAuth {
                     (nextRefresh == null || nextRefresh.isEmpty()) ? refreshToken : nextRefresh,
                     (nextUserId == null || nextUserId.isEmpty()) ? userId : nextUserId,
                     displayName,
-                    captchaToken);
+                    captchaToken, libraryScope);
         }
 
         String toJson() throws JSONException {
@@ -134,6 +143,7 @@ public final class XunleiAuth {
                     .put("user_id", userId)
                     .put("display_name", displayName)
                     .put("captcha_token", captchaToken)
+                    .put("library_scope", libraryScope)
                     .toString();
         }
 
@@ -149,7 +159,7 @@ public final class XunleiAuth {
                     o.optString("refresh_token", ""),
                     o.optString("user_id", ""),
                     o.optString("display_name", ""),
-                    o.optString("captcha_token", ""));
+                    o.optString("captcha_token", ""), o.optString("library_scope", ""));
         }
     }
 
@@ -193,7 +203,7 @@ public final class XunleiAuth {
         }
     }
 
-    public static void saveSession(Context context, Session session) throws IOException {
+    public static synchronized void saveSession(Context context, Session session) throws IOException {
         try {
             DeviceVault.write(context.getApplicationContext(), VAULT_KEY,
                     session == null ? null : session.toJson());
@@ -202,7 +212,7 @@ public final class XunleiAuth {
         }
     }
 
-    public static void clearSession(Context context) {
+    public static synchronized void clearSession(Context context) {
         try {
             DeviceVault.write(context.getApplicationContext(), VAULT_KEY, null);
         } catch (IOException ignored) {
@@ -228,8 +238,12 @@ public final class XunleiAuth {
 
     /** Creates an auto-refreshing OkHttpClient backed by the persisted Xunlei session. */
     public static OkHttpClient createAuthorizedClient(Context context) {
+        return createAuthorizedClient(context, null);
+    }
+
+    private static OkHttpClient createAuthorizedClient(Context context, String scope) {
         Session session = loadSession(context);
-        if (session == null) return null;
+        if (session == null || (scope != null && !scope.equals(session.libraryScope))) return null;
         return RAW_HTTP.newBuilder()
                 .addInterceptor(new AuthInterceptor(context.getApplicationContext(), session))
                 .build();
@@ -237,7 +251,11 @@ public final class XunleiAuth {
 
     /** Restores a ready-to-use native XunleiCatalog if a persisted session exists. */
     public static XunleiCatalog restoreCatalog(Context context) {
-        OkHttpClient client = createAuthorizedClient(context);
+        return restoreCatalog(context, null);
+    }
+
+    public static XunleiCatalog restoreCatalog(Context context, String scope) {
+        OkHttpClient client = createAuthorizedClient(context, scope);
         if (client == null) return null;
         return new XunleiCatalog(client, HttpUrl.get(FILES_ENDPOINT));
     }
@@ -495,6 +513,16 @@ public final class XunleiAuth {
         String type = resp.optString("token_type", current.tokenType);
         String uid = resp.optString("user_id", resp.optString("sub", current.userId));
         Session updated = current.withTokens(type, access, refresh, uid);
+        return persistRefresh(context, current, updated);
+    }
+
+    private static synchronized Session persistRefresh(Context context, Session previous, Session updated)
+            throws IOException {
+        Session latest = loadSession(context);
+        if (latest == null || !latest.libraryScope.equals(previous.libraryScope)) {
+            throw new IOException("迅雷网盘账号已切换，请重新打开目录");
+        }
+        if (!latest.accessToken.equals(previous.accessToken)) return latest;
         saveSession(context, updated);
         return updated;
     }
@@ -599,8 +627,7 @@ public final class XunleiAuth {
         private synchronized Session refreshCaptcha(String action) {
             try {
                 String next = refreshCaptchaAtLogin(session.deviceId, action, session.userId, session.captchaToken);
-                session = session.withCaptcha(next);
-                saveSession(appContext, session);
+                session = persistRefresh(appContext, session, session.withCaptcha(next));
             } catch (Exception ignored) {
             }
             return session;

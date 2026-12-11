@@ -55,7 +55,7 @@ try {
     $version = [IO.File]::ReadAllText((Join-Path $out 'build-tools.txt'))
     $javac = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME 'bin/javac.exe' } else { 'javac' }
     $jar = if ($env:JAVA_HOME) { Join-Path $env:JAVA_HOME 'bin/jar.exe' } else { 'jar' }
-    $sources = @('AndroidChecks.java', 'FolderMediaChecks.java', 'BrowserEntryChecks.java', 'QuarkFolderChecks.java', 'ParallelRangeChecks.java', 'SubtitleSearchChecks.java', 'SidecarSubtitleChecks.java', 'SubtitleMemoryChecks.java', 'WatchArtworkChecks.java') |
+    $sources = @('AndroidChecks.java', 'AudioTrackChecks.java', 'FolderMediaChecks.java', 'BrowserEntryChecks.java', 'PosterMetadataChecks.java', 'PosterSubtitleMatcherChecks.java', 'PosterWallTitleChecks.java', 'PosterLibraryChecks.java', 'PosterExtrasChecks.java', 'PosterClipChecks.java', 'BluRayPlaylistChecks.java', 'DiscImageChecks.java', 'DiscTransportChecks.java', 'QuarkFolderChecks.java', 'ParallelRangeChecks.java', 'SubtitleSearchChecks.java', 'SidecarSubtitleChecks.java', 'SubtitleMemoryChecks.java', 'WatchArtworkChecks.java') |
         ForEach-Object { Join-Path $PSScriptRoot $_ }
     & $javac --release 8 -encoding UTF-8 -classpath $cp -d $classes @sources
     if ($LASTEXITCODE) { throw 'Java compilation failed.' }

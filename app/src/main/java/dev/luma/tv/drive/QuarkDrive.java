@@ -65,16 +65,25 @@ public final class QuarkDrive {
     public static final class Session {
         public final String cookie;
         public final String displayName;
+        public final String libraryScope;
 
         public Session(String cookie, String displayName) {
+            this(cookie, displayName, "");
+        }
+
+        private Session(String cookie, String displayName, String scope) {
             this.cookie = cookie == null ? "" : cookie;
             this.displayName = displayName == null ? "" : displayName;
+            this.libraryScope = scope.isEmpty()
+                    ? java.util.UUID.nameUUIDFromBytes(this.cookie.getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString()
+                    : scope;
         }
 
         String toJson() throws JSONException {
             return new JSONObject()
                     .put("cookie", cookie)
                     .put("display_name", displayName)
+                    .put("library_scope", libraryScope)
                     .toString();
         }
 
@@ -82,7 +91,7 @@ public final class QuarkDrive {
             JSONObject o = new JSONObject(raw);
             String c = o.optString("cookie", "");
             if (c.isEmpty()) return null;
-            return new Session(c, o.optString("display_name", ""));
+            return new Session(c, o.optString("display_name", ""), o.optString("library_scope", ""));
         }
     }
 
@@ -110,25 +119,30 @@ public final class QuarkDrive {
         public final String id;
         public final String name;
         public final boolean directory;
-        public final long size;
+        public final long size, addedAt;
         public final int category;
+        public final String thumbnail;
 
-        Entry(String id, String name, boolean directory, long size, int category) {
+        Entry(String id, String name, boolean directory, long size, int category, String thumbnail, long addedAt) {
             this.id = id;
             this.name = name;
             this.directory = directory;
             this.size = size;
             this.category = category;
+            this.thumbnail = thumbnail;
+            this.addedAt = addedAt;
         }
     }
 
     public static final class Page {
         public final List<Entry> entries;
         public final boolean hasMore;
+        public final boolean incomplete;
 
-        Page(List<Entry> entries, boolean hasMore) {
+        Page(List<Entry> entries, boolean hasMore, boolean incomplete) {
             this.entries = Collections.unmodifiableList(entries);
             this.hasMore = hasMore;
+            this.incomplete = incomplete;
         }
     }
 
@@ -150,7 +164,7 @@ public final class QuarkDrive {
         }
     }
 
-    public static void saveSession(Context context, Session session) throws IOException {
+    public static synchronized void saveSession(Context context, Session session) throws IOException {
         try {
             DeviceVault.write(context.getApplicationContext(), VAULT_KEY,
                     session == null ? null : session.toJson());
@@ -159,7 +173,7 @@ public final class QuarkDrive {
         }
     }
 
-    public static void clearSession(Context context) {
+    public static synchronized void clearSession(Context context) {
         try {
             DeviceVault.write(context.getApplicationContext(), VAULT_KEY, null);
         } catch (IOException ignored) {
@@ -215,6 +229,7 @@ public final class QuarkDrive {
     private static Session exchangeServiceTicket(Context context, String serviceTicket) throws IOException {
         Map<String, String> cookies = new LinkedHashMap<>();
         String nickname = "";
+        String uid = "";
 
         // 1) Exchange service_ticket at pan.quark.cn/account/info to get __pus & user cookies
         String infoUrl = PAN_BASE + "/account/info?st=" + serviceTicket + "&lw=scan";
@@ -230,7 +245,10 @@ public final class QuarkDrive {
             JSONObject json = parseJson(body);
             if (json != null) {
                 JSONObject data = json.optJSONObject("data");
-                if (data != null) nickname = data.optString("nickname", "");
+                if (data != null) {
+                    nickname = data.optString("nickname", "");
+                    uid = data.optString("user_id", "");
+                }
             }
         }
 
@@ -252,7 +270,7 @@ public final class QuarkDrive {
         if (cookieHeader.isEmpty()) {
             throw new IOException("未能获取夸克网盘会话 Cookie。");
         }
-        Session session = new Session(cookieHeader, nickname);
+        Session session = new Session(cookieHeader, nickname, uid.isEmpty() || uid.equals("null") ? "" : "uid-" + uid);
         saveSession(context, session);
         Log.i(TAG, "Quark login succeeded, nickname=" + nickname);
         return session;
@@ -304,12 +322,16 @@ public final class QuarkDrive {
             boolean dir = row.optBoolean("dir", false) || row.optInt("file_type", 1) == 0;
             long size = row.optLong("size", 0L);
             int category = row.optInt("category", 0);
-            entries.add(new Entry(fid, name, dir, size, category));
+            String thumbnail = row.optString("big_thumbnail", "");
+            if (!thumbnail.startsWith("https://")) thumbnail = row.optString("thumbnail", "");
+            if (row.optBoolean("trashed") || row.optInt("trashed") == 1) continue;
+            entries.add(new Entry(fid, name, dir, size, category, thumbnail, XunleiCatalog.timestamp(row.opt("created_at"))));
         }
         JSONObject meta = json.optJSONObject("metadata");
         long total = meta == null ? -1L : meta.optLong("_total", -1L);
         boolean more = total >= 0 ? (long) page * PAGE_SIZE < total : list.length() >= PAGE_SIZE;
-        return new Page(entries, more && list.length() > 0);
+        boolean incomplete = list.length() == 0 && total > (long) (page - 1) * PAGE_SIZE;
+        return new Page(entries, more && list.length() > 0, incomplete);
     }
 
     static JSONObject readDriveReply(Response response, String error) throws IOException {
@@ -349,7 +371,7 @@ public final class QuarkDrive {
             JSONObject json = readDriveReply(res, "无法获取夸克影片直链");
             JSONArray data = json.optJSONArray("data");
             JSONObject file = data == null ? null : data.optJSONObject(0);
-            if (file == null) {
+            if (file == null || file.optBoolean("trashed") || file.optInt("trashed") == 1) {
                 throw new IOException("此文件没有可用的直链地址。");
             }
             String downloadUrl = file.optString("download_url", "");
@@ -360,15 +382,17 @@ public final class QuarkDrive {
         }
     }
 
-    private static void updateSessionCookiesIfChanged(Context context, Session current, List<String> setCookies) {
+    private static synchronized void updateSessionCookiesIfChanged(Context context, Session current, List<String> setCookies) {
         if (setCookies == null || setCookies.isEmpty()) return;
         Map<String, String> merged = parseCookieHeader(current.cookie);
         int before = merged.hashCode();
         collectCookies(merged, setCookies);
         String next = formatCookies(merged);
         if (!next.equals(current.cookie) && merged.hashCode() != before) {
+            Session latest = loadSession(context);
+            if (latest == null || !current.cookie.equals(latest.cookie)) return;
             try {
-                saveSession(context, new Session(next, current.displayName));
+                saveSession(context, new Session(next, current.displayName, current.libraryScope));
             } catch (IOException ignored) {
             }
         }

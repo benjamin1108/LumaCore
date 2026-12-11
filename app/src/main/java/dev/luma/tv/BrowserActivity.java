@@ -2,7 +2,10 @@ package dev.luma.tv;
 
 import android.Manifest;
 import android.app.Activity;
-import android.content.ContentUris;
+import static dev.luma.tv.PosterDirectories.LOCAL_ROOT_HUB;
+import static dev.luma.tv.PosterDirectories.LOCAL_MEDIASTORE_ALL;
+import static dev.luma.tv.PosterDirectories.LOCAL_ADD_SAF;
+import static dev.luma.tv.PosterDirectories.SAF_PREFIX;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
@@ -10,9 +13,8 @@ import android.graphics.text.LineBreaker;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Environment;
+import android.os.CancellationSignal;
 import android.provider.DocumentsContract;
-import android.provider.MediaStore;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -52,12 +54,16 @@ import org.json.JSONObject;
  * Dual-Pane Series Detail & Cloud / Local / USB / SAF Directory Browser (Screen 2 across all 3 themes):
  * - Left pane: clean title, release details, original name, folder series stats,
  *   sidecar subtitle auto-match card, and quick playback / version selector buttons.
- * - Right pane: infinite-paginated RecyclerView with watch-history progress badges & natural episode sorting.
+ * - Right pane: a globally sorted directory with watch-history progress badges.
  */
 public final class BrowserActivity extends Activity {
     public static final String EXTRA_MODE = "mode";
     public static final String EXTRA_INITIAL_ID = "initialId";
     public static final String EXTRA_INITIAL_TITLE = "initialTitle";
+    public static final String EXTRA_PICK_LIBRARY = "pickLibrary";
+    static final String EXTRA_RESCAN_SCOPE = "rescanLibraryScope";
+    static final String EXTRA_RESCAN_HINT = "rescanLibraryHint";
+    static final String EXTRA_RESCAN_PATH = "rescanLibraryPath";
 
     public static final String MODE_XUNLEI = CoreBridge.DRIVE_XUNLEI;
     public static final String MODE_QUARK = CoreBridge.DRIVE_QUARK;
@@ -66,11 +72,6 @@ public final class BrowserActivity extends Activity {
     private static final int REQ_STORAGE_PERM = 201;
     private static final int REQ_OPEN_SAF_TREE = 202;
     private static final int REQ_REAUTH = 203;
-
-    private static final String LOCAL_ROOT_HUB = "__ROOT_HUB__";
-    private static final String LOCAL_MEDIASTORE_ALL = "__MEDIASTORE_ALL__";
-    private static final String LOCAL_ADD_SAF = "__ADD_SAF__";
-    private static final String SAF_PREFIX = "saf:";
 
     private static final class Crumb {
         final String id;
@@ -90,7 +91,7 @@ public final class BrowserActivity extends Activity {
         final String space;
         final String directUri;
         final boolean directory;
-        final long size;
+        final long size, addedAt;
         final boolean specialAction;
 
         // Enriched fields
@@ -98,13 +99,14 @@ public final class BrowserActivity extends Activity {
         final BrowserEntryLabel label;
         JSONObject historyRow;
 
-        DirItem(String id, String name, String space, String directUri, boolean directory, long size, boolean specialAction) {
+        DirItem(String id, String name, String space, String directUri, boolean directory, long size, long addedAt, boolean specialAction) {
             this.id = id == null ? "" : id;
             this.name = name == null ? "" : name;
             this.space = space == null ? "" : space;
             this.directUri = directUri == null ? "" : directUri;
             this.directory = directory;
             this.size = size;
+            this.addedAt = addedAt;
             this.specialAction = specialAction;
             this.parsed = MediaTitleParser.parse(this.name);
             this.label = BrowserEntryLabel.from(parsed,
@@ -114,35 +116,26 @@ public final class BrowserActivity extends Activity {
 
     private LumaTheme theme;
     private String mode = MODE_QUARK;
+    private PosterDirectories directories;
     private final Deque<Crumb> backStack = new ArrayDeque<>();
     private String currentFolderId = "";
     private String currentFolderName = "";
     private String restoreChildId;
 
-    // Pagination state
     private int loadGen;
     private int mediaRequest;
-    private boolean loadingMore = false;
-    private boolean hasMorePages = false;
-    private String xunleiNextCursor = "";
-    private int quarkPage = 1;
+    private CancellationSignal directoryRequest;
 
-    private static final class FolderPage {
-        final List<DirItem> entries;
-        final String nextCursor;
-        final boolean hasMore;
-
-        FolderPage(List<DirItem> entries, String nextCursor, boolean hasMore) {
-            this.entries = entries;
-            this.nextCursor = nextCursor;
-            this.hasMore = hasMore;
-        }
-    }
+    private TvFocusFrame libraryButton;
+    private TextView libraryButtonLabel;
+    private CancellationSignal libraryScan;
+    private boolean rescanRequested;
 
     private final List<DirItem> allLoadedItems = new ArrayList<>();
     private final List<DirItem> visibleItems = new ArrayList<>();
     private DirItem activePreviewItem;
     private int lastFocusedAdapterPos = 0;
+    private final SimpleDateFormat entryDate = new SimpleDateFormat("yyyy-MM-dd", Locale.ROOT);
 
     // Views
     private AuroraBackdropView backdrop;
@@ -178,6 +171,7 @@ public final class BrowserActivity extends Activity {
         if (MODE_XUNLEI.equals(m) || MODE_QUARK.equals(m) || MODE_LOCAL.equals(m)) {
             mode = m;
         }
+        directories = new PosterDirectories(this, mode);
         String initId = getIntent().getStringExtra(EXTRA_INITIAL_ID);
         String initTitle = getIntent().getStringExtra(EXTRA_INITIAL_TITLE);
         if (MODE_LOCAL.equals(mode)) {
@@ -191,11 +185,11 @@ public final class BrowserActivity extends Activity {
             currentFolderName = TextUtils.isEmpty(initTitle) ? "夸克网盘" : initTitle;
         }
 
+        rescanRequested = getIntent().hasExtra(EXTRA_RESCAN_SCOPE);
         buildUi();
-        if (MODE_LOCAL.equals(mode) && !hasLocalStoragePermission()) {
+        if (MODE_LOCAL.equals(mode) && !currentFolderId.startsWith(SAF_PREFIX) && !hasLocalStoragePermission()) {
             requestLocalStoragePermission();
-        }
-        loadFolder(true);
+        } else loadFolder(true);
     }
 
     @Override
@@ -215,6 +209,12 @@ public final class BrowserActivity extends Activity {
     protected void onPause() {
         mediaRequest++;
         super.onPause();
+    }
+
+    @Override protected void onDestroy() {
+        if (directoryRequest != null) directoryRequest.cancel();
+        if (libraryScan != null) libraryScan.cancel();
+        super.onDestroy();
     }
 
     private void buildUi() {
@@ -259,6 +259,19 @@ public final class BrowserActivity extends Activity {
         tvBreadcrumb.setPadding(LumaTheme.px(this, 14), 0, LumaTheme.px(this, 24), 0);
         topBar.addView(tvBreadcrumb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        TextView[] libraryOut = new TextView[1];
+        libraryButton = createTopPill("收录此目录", LumaIcons.FOLDER, libraryOut);
+        libraryButtonLabel = libraryOut[0];
+        libraryButton.setOnClickListener(v -> {
+            if (libraryScan != null) libraryScan.cancel();
+            else if (isBluRayFolder()) openBluRayFolder();
+            else startLibraryScan();
+        });
+        LinearLayout.LayoutParams libraryLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(this, 54));
+        libraryLp.rightMargin = LumaTheme.px(this, 12);
+        topBar.addView(libraryButton, libraryLp);
+
         TextView[] filterOut = new TextView[1];
         TvFocusFrame btnFilter = createTopPill(filterLabelText(), LumaIcons.VIDEO, filterOut);
         tvFilterLabel = filterOut[0];
@@ -276,7 +289,7 @@ public final class BrowserActivity extends Activity {
         TvFocusFrame btnSort = createTopPill(sortLabelText(), LumaIcons.LIST, sortOut);
         tvSortLabel = sortOut[0];
         btnSort.setOnClickListener(v -> {
-            int next = (CinemaPrefs.browserSortMode(this) + 1) % 3;
+            int next = CinemaPrefs.browserSortMode(this) == CinemaPrefs.SORT_ADDED ? CinemaPrefs.SORT_NAME : CinemaPrefs.SORT_ADDED;
             CinemaPrefs.setBrowserSortMode(this, next);
             tvSortLabel.setText(sortLabelText());
             rebuildVisibleItems(true);
@@ -538,7 +551,7 @@ public final class BrowserActivity extends Activity {
 
     private String sortLabelText() {
         int s = CinemaPrefs.browserSortMode(this);
-        return s == 0 ? "剧集排序" : (s == 1 ? "名称排序" : "体积排序");
+        return s == CinemaPrefs.SORT_NAME ? "按名称" : "按新增时间";
     }
 
     private void updateClock() {
@@ -558,55 +571,186 @@ public final class BrowserActivity extends Activity {
 
     // ---- Directory Loading & Pagination ----
 
+    private boolean isBluRayFolder() {
+        return "BDMV".equalsIgnoreCase(currentFolderName) || new PosterLibraryPath(
+                PosterLibraryPath.folder(mode, currentFolderId, currentFolderName)).discRoot;
+    }
+
+    private String libraryActionLabel() { return isBluRayFolder() ? "播放蓝光正片" : "收录此目录"; }
+
+    private void openBluRayFolder() {
+        String id = currentFolderId;
+        int request = ++mediaRequest;
+        LumaApp.runIo(() -> {
+            try {
+                Intent play = PosterLibrary.indexedDiscIntent(this, mode, id, -1);
+                LumaApp.runMain(() -> {
+                    if (request == mediaRequest && !isFinishing() && !isDestroyed()) startActivity(play);
+                });
+            } catch (PosterLibrary.UnindexedDisc firstVisit) {
+                LumaApp.runMain(() -> {
+                    if (request == mediaRequest && !isFinishing() && !isDestroyed()) startLibraryScan(id, -1);
+                });
+            } catch (RuntimeException error) {
+                LumaApp.runMain(() -> { if (request == mediaRequest) LumaTheme.toast(this, "读取原盘记录失败，请重新打开目录"); });
+            }
+        });
+    }
+
+    private void startLibraryScan() { startLibraryScan(null, 0); }
+
+    private void startLibraryScan(String playDiscId, long position) {
+        if (libraryScan != null || LOCAL_ROOT_HUB.equals(currentFolderId)) return;
+        if (LOCAL_MEDIASTORE_ALL.equals(currentFolderId) && !hasLocalStoragePermission()) {
+            LumaTheme.toast(this, "收录系统视频库需要视频读取权限，也可以添加授权目录");
+            return;
+        }
+        String folderId = currentFolderId;
+        String folderName = currentFolderName;
+        String requestedScope = getIntent().getStringExtra(EXTRA_RESCAN_SCOPE);
+        String parentHint = "";
+        String walkedPath = "";
+        String savedPath = getIntent().getStringExtra(EXTRA_RESCAN_PATH);
+        String initialId = getIntent().getStringExtra(EXTRA_INITIAL_ID);
+        for (Iterator<Crumb> it = backStack.descendingIterator(); it.hasNext();) {
+            Crumb crumb = it.next();
+            if (LOCAL_ROOT_HUB.equals(crumb.id)) continue;
+            parentHint = PosterLibraryScanner.seriesHint(crumb.name, parentHint);
+            walkedPath = crumb.id.equals(initialId) && !TextUtils.isEmpty(savedPath) ? savedPath
+                    : PosterLibraryPath.append(walkedPath, crumb.name);
+        }
+        if (parentHint.isEmpty() && folderId.startsWith("/")) {
+            File parent = new File(folderId).getParentFile();
+            if (parent != null) parentHint = parent.getName();
+        }
+        String savedHint = getIntent().getStringExtra(EXTRA_RESCAN_HINT);
+        boolean originalRoot = folderId.equals(getIntent().getStringExtra(EXTRA_INITIAL_ID));
+        String displayName = folderId.startsWith(SAF_PREFIX) && folderName.startsWith("授权目录 · ")
+                ? folderName.substring("授权目录 · ".length()) : folderName;
+        final String hint = originalRoot && savedHint != null ? savedHint : LOCAL_MEDIASTORE_ALL.equals(folderId) ? ""
+                : PosterLibraryScanner.seriesHint(displayName, parentHint);
+        String location = PosterLibraryPath.folder(mode, folderId, displayName);
+        final String scanPath = originalRoot && !TextUtils.isEmpty(savedPath) ? savedPath
+                : location.equals(displayName) ? PosterLibraryPath.append(walkedPath, displayName) : location;
+        CancellationSignal cancel = new CancellationSignal();
+        int request = mediaRequest;
+        libraryScan = cancel;
+        libraryButtonLabel.setText("取消扫描");
+        LumaApp.runIo(() -> {
+            String scope = PosterLibrary.account(this, mode);
+            PosterLibrary.Folder root = new PosterLibrary.Folder(mode, scope, folderId, folderName, hint, false, scanPath);
+            Object ticket = PosterLibrary.begin(root);
+            String message;
+            boolean success = false;
+            Intent discIntent = null;
+            try {
+                if (scope.isEmpty() || (requestedScope != null && !requestedScope.equals(scope))) {
+                    throw new IOException("请先连接收录目录时的网盘账号");
+                }
+                long[] nextUpdate = {0L};
+                PosterLibrary.ScanDiscs discs = new PosterLibrary.ScanDiscs(this, root, cancel,
+                        new PosterDiscProbe(this, mode, cancel));
+                List<PosterLibrary.Item> files = PosterLibraryScanner.collect(root, hint,
+                        (id, cursor, page) -> {
+                            if (!MODE_LOCAL.equals(mode) && !scope.equals(PosterLibrary.account(this, mode))) {
+                                throw new IOException("网盘账号已切换，请重新选择目录");
+                            }
+                            PosterLibraryScanner.Page data = directories.read(id, cursor, page, cancel);
+                            if (!MODE_LOCAL.equals(mode) && !scope.equals(PosterLibrary.account(this, mode))) {
+                                throw new IOException("网盘账号已切换，请重新选择目录");
+                            }
+                            return data;
+                        },
+                        discs, cancel::throwIfCanceled, (folders, videos) -> {
+                            long now = android.os.SystemClock.uptimeMillis();
+                            if (now < nextUpdate[0]) return;
+                            nextUpdate[0] = now + 350;
+                            LumaApp.runMain(() -> {
+                                if (libraryScan == cancel && !isFinishing() && !isDestroyed()) {
+                                    libraryButtonLabel.setText("取消扫描 · " + videos + " 部");
+                                }
+                            });
+                        });
+                PosterLibrary.replace(this, root, ticket, files, cancel);
+                discs.scheduleRetry();
+                int count = 0;
+                for (PosterLibrary.Item file : files) if (file.isVideo()) count++;
+                message = "「" + folderName + "」已收录 " + count + " 个视频" + (discs.retry ? "，部分光盘将重新同步" : "");
+                if (playDiscId != null) {
+                    try { discIntent = PosterLibrary.indexedDiscIntent(this, mode, playDiscId, position); }
+                    catch (PosterLibrary.UnindexedDisc missing) {
+                        message = discs.retry ? "暂时无法读取光盘，请稍后重试" : "此光盘未找到可播放的蓝光正片";
+                    }
+                }
+                success = true;
+            } catch (android.os.OperationCanceledException | java.util.concurrent.CancellationException e) {
+                message = "扫描已取消";
+            } catch (Exception e) {
+                message = "收录失败 · " + (TextUtils.isEmpty(e.getMessage()) ? "请检查媒体来源，再重新扫描" : e.getMessage());
+            } finally {
+                PosterLibrary.end(root, ticket);
+            }
+            final boolean done = success;
+            final String status = message;
+            final Intent play = discIntent;
+            LumaApp.runMain(() -> {
+                if (libraryScan != cancel || isFinishing() || isDestroyed()) return;
+                libraryScan = null;
+                libraryButtonLabel.setText(libraryActionLabel());
+                libraryButton.setVisibility(LOCAL_ROOT_HUB.equals(currentFolderId) ? View.GONE : View.VISIBLE);
+                if (play != null && request == mediaRequest) { startActivity(play); return; }
+                LumaTheme.toast(this, status);
+                if (playDiscId == null && done && getIntent().getBooleanExtra(EXTRA_PICK_LIBRARY, false)) {
+                    setResult(RESULT_OK);
+                    finish();
+                }
+            });
+        });
+    }
+
     private void loadFolder(boolean autoFocusResume) {
         TvNotice.dismiss(this);
         loadGen++;
         mediaRequest++;
-        hasMorePages = false;
-        xunleiNextCursor = "";
-        quarkPage = 1;
+        if (directoryRequest != null) directoryRequest.cancel();
+        directoryRequest = new CancellationSignal();
         allLoadedItems.clear();
         visibleItems.clear();
         adapter.notifyDataSetChanged();
 
         updateDetailForEmptyFolder();
         updateBreadcrumbText();
+        if (libraryScan == null) libraryButtonLabel.setText(libraryActionLabel());
+        libraryButton.setVisibility(LOCAL_ROOT_HUB.equals(currentFolderId) && libraryScan == null ? View.GONE : View.VISIBLE);
         tvEmptyStatus.setVisibility(View.VISIBLE);
         tvEmptyStatus.setText("正在读取片库目录…");
 
-        loadPage(autoFocusResume);
-    }
-
-    private void loadNextPageIfNeeded() {
-        if (loadingMore || !hasMorePages) return;
-        loadPage(false);
-    }
-
-    private void loadPage(boolean autoFocusResume) {
-        loadingMore = true;
+        final CancellationSignal request = directoryRequest;
         final int gen = loadGen;
         final String folderId = currentFolderId;
-        final String cursor = xunleiNextCursor;
-        final int pageNumber = quarkPage;
         LumaApp.runIo(() -> {
             try {
-                FolderPage page = fetchPageBlocking(folderId, cursor, pageNumber);
-                matchHistory(page.entries, CoreBridge.historyAll(this));
+                List<FolderMediaHelper.SiblingItem> files = PosterDirectories.listing(folderId,
+                        (folder, cursor, page) -> directories.read(folder, cursor, page, null), request);
+                List<DirItem> entries = new ArrayList<>(files.size());
+                for (FolderMediaHelper.SiblingItem file : files) {
+                    entries.add(new DirItem(file.id, file.name, file.space, file.directUri, file.directory, file.size,
+                            file.addedAt, LOCAL_ADD_SAF.equals(file.id)));
+                }
+                matchHistory(entries, CoreBridge.historyAll(this));
                 LumaApp.runMain(() -> {
                     if (gen != loadGen || isFinishing() || isDestroyed()) return;
-                    loadingMore = false;
-                    xunleiNextCursor = page.nextCursor;
-                    quarkPage = pageNumber + 1;
-                    hasMorePages = page.hasMore;
-                    boolean focusList = pageNumber == 1 || visibleItems.isEmpty() || recyclerView.hasFocus();
-                    allLoadedItems.addAll(page.entries);
-                    rebuildVisibleItems(autoFocusResume, focusList);
+                    allLoadedItems.addAll(entries);
+                    rebuildVisibleItems(autoFocusResume);
+                    if (rescanRequested) {
+                        rescanRequested = false;
+                        startLibraryScan();
+                    }
                 });
             } catch (Exception e) {
                 LumaApp.runMain(() -> {
                     if (gen != loadGen || isFinishing() || isDestroyed()) return;
-                    loadingMore = false;
-                    if (e instanceof QuarkDrive.AuthExpiredException || e instanceof XunleiUnauthedException
+                    if (e instanceof QuarkDrive.AuthExpiredException || e instanceof PosterDirectories.XunleiUnauthedException
                             || (e instanceof XunleiCatalog.HttpFailure && ((XunleiCatalog.HttpFailure) e).status == 401)) {
                         handleAuthExpired(mode, e.getMessage());
                     } else if (visibleItems.isEmpty()) {
@@ -617,137 +761,6 @@ public final class BrowserActivity extends Activity {
                 });
             }
         });
-    }
-
-    private FolderPage fetchPageBlocking(String folderId, String cursor, int pageNumber) throws Exception {
-        List<DirItem> out = new ArrayList<>();
-        if (MODE_XUNLEI.equals(mode)) {
-            XunleiCatalog catalog = XunleiAuth.restoreCatalog(getApplicationContext());
-            if (catalog == null) throw new XunleiUnauthedException("迅雷云盘未登录");
-            XunleiCatalog.Page p = catalog.list(folderId, cursor);
-            for (XunleiCatalog.Entry e : p.entries) {
-                out.add(new DirItem(e.id, e.name, e.space, "", e.directory, e.size, false));
-            }
-            return new FolderPage(out, p.nextCursor, !TextUtils.isEmpty(p.nextCursor));
-        }
-
-        if (MODE_QUARK.equals(mode)) {
-            QuarkDrive.Page p = QuarkDrive.list(getApplicationContext(), folderId, pageNumber);
-            for (QuarkDrive.Entry e : p.entries) {
-                out.add(new DirItem(e.id, e.name, "", "", e.directory, e.size, false));
-            }
-            return new FolderPage(out, "", p.hasMore);
-        }
-
-        // MODE_LOCAL
-        return new FolderPage(listLocalDirectory(folderId), "", false);
-    }
-
-    private List<DirItem> listLocalDirectory(String folderId) throws IOException {
-        List<DirItem> out = new ArrayList<>();
-        if (LOCAL_ROOT_HUB.equals(folderId)) {
-            out.add(new DirItem(LOCAL_MEDIASTORE_ALL, "本机全部视频合集（自动扫描）", "", "", true, 0L, false));
-            File ext = Environment.getExternalStorageDirectory();
-            if (ext != null && ext.exists()) {
-                out.add(new DirItem(ext.getAbsolutePath(), "内部存储 · " + ext.getAbsolutePath(), "", "", true, 0L, false));
-            }
-            // Detect USB / OTG / external volumes
-            File storageRoot = new File("/storage");
-            File[] vols = storageRoot.listFiles();
-            if (vols != null) {
-                for (File v : vols) {
-                    String n = v.getName();
-                    if ("emulated".equals(n) || "self".equals(n)) continue;
-                    if (v.isDirectory() && v.canRead()) {
-                        out.add(new DirItem(v.getAbsolutePath(), "USB 外置存储 · " + n, "", "", true, 0L, false));
-                    }
-                }
-            }
-            for (CinemaPrefs.SavedEntry saf : CinemaPrefs.savedSafFolders(this)) {
-                out.add(new DirItem(SAF_PREFIX + saf.uri, "授权目录 · " + saf.title, "", "", true, 0L, false));
-            }
-            out.add(new DirItem(LOCAL_ADD_SAF, "+ 添加本地 / USB / NAS 授权目录", "", "", false, 0L, true));
-            return out;
-        }
-
-        if (LOCAL_MEDIASTORE_ALL.equals(folderId)) {
-            String[] proj = {
-                MediaStore.Video.Media._ID,
-                MediaStore.Video.Media.DISPLAY_NAME,
-                MediaStore.Video.Media.SIZE
-            };
-            try (Cursor cur = getContentResolver().query(
-                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                    proj,
-                    null,
-                    null,
-                    MediaStore.Video.Media.DATE_MODIFIED + " DESC")) {
-                if (cur != null) {
-                    int idCol = cur.getColumnIndexOrThrow(MediaStore.Video.Media._ID);
-                    int nameCol = cur.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME);
-                    int sizeCol = cur.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE);
-                    while (cur.moveToNext() && out.size() < 300) {
-                        long id = cur.getLong(idCol);
-                        String name = cur.getString(nameCol);
-                        long sz = cur.getLong(sizeCol);
-                        Uri uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id);
-                        out.add(new DirItem(Long.toString(id), name, "", uri.toString(), false, sz, false));
-                    }
-                }
-            }
-            return out;
-        }
-
-        if (folderId.startsWith(SAF_PREFIX)) {
-            return listSafDirectory(folderId.substring(SAF_PREFIX.length()));
-        }
-
-        File dir = new File(folderId);
-        File[] files = dir.listFiles();
-        if (files == null) throw new IOException("无法读取目录，请确认存储设备已连接，并检查目录访问授权。");
-        for (File f : files) {
-            if (f.getName().startsWith(".")) continue;
-            boolean isDir = f.isDirectory();
-            String uri = isDir ? "" : Uri.fromFile(f).toString();
-            out.add(new DirItem(f.getAbsolutePath(), f.getName(), "", uri, isDir, isDir ? 0L : f.length(), false));
-        }
-        return out;
-    }
-
-    private List<DirItem> listSafDirectory(String rawUri) throws IOException {
-        List<DirItem> out = new ArrayList<>();
-        Uri parsed = Uri.parse(rawUri);
-        String docId = DocumentsContract.isDocumentUri(this, parsed)
-                ? DocumentsContract.getDocumentId(parsed)
-                : DocumentsContract.getTreeDocumentId(parsed);
-        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(parsed, docId);
-        String[] proj = {
-            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-            DocumentsContract.Document.COLUMN_MIME_TYPE,
-            DocumentsContract.Document.COLUMN_SIZE
-        };
-        try (Cursor c = getContentResolver().query(childrenUri, proj, null, null, null)) {
-            if (c == null) throw new IOException("无法读取授权目录，请确认设备已连接。");
-            while (c.moveToNext()) {
-                String childId = c.getString(0);
-                String name = c.getString(1);
-                String mime = c.getString(2);
-                long size = c.isNull(3) ? 0L : c.getLong(3);
-                if (TextUtils.isEmpty(name) || name.startsWith(".")) continue;
-                boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
-                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(parsed, childId);
-                out.add(new DirItem(
-                        isDir ? (SAF_PREFIX + docUri.toString()) : childId,
-                        name,
-                        "",
-                        isDir ? "" : docUri.toString(),
-                        isDir,
-                        size,
-                        false));
-            }
-        }
-        return out;
     }
 
     private void refreshHistoryMatches() {
@@ -787,15 +800,14 @@ public final class BrowserActivity extends Activity {
             }
         }
 
-        Collections.sort(dirs, (a, b) -> a.name.compareToIgnoreCase(b.name));
-        Collections.sort(files, (a, b) -> {
-            boolean va = FolderMediaHelper.isVideoFilename(a.name);
-            boolean vb = FolderMediaHelper.isVideoFilename(b.name);
-            if (va != vb) return va ? -1 : 1;
-            if (sortMode == 2) return Long.compare(b.size, a.size);
-            if (sortMode == 1) return a.name.compareToIgnoreCase(b.name);
-            return FolderMediaHelper.compareEpisodeOrder(a.parsed, b.parsed);
-        });
+        java.util.Comparator<DirItem> order = (a, b) -> {
+            int time = sortMode == CinemaPrefs.SORT_ADDED ? Long.compare(b.addedAt, a.addedAt) : 0;
+            if (time != 0) return time;
+            int name = a.name.compareToIgnoreCase(b.name);
+            return name != 0 ? name : a.id.compareTo(b.id);
+        };
+        Collections.sort(dirs, order);
+        Collections.sort(files, order);
 
         visibleItems.clear();
         visibleItems.addAll(dirs);
@@ -806,18 +818,14 @@ public final class BrowserActivity extends Activity {
         if (visibleItems.isEmpty()) {
             tvEmptyStatus.setVisibility(View.VISIBLE);
             updateDetailForEmptyFolder();
-            if (hasMorePages) {
-                tvEmptyStatus.setText("正在读取下一页…");
-                loadNextPageIfNeeded();
-            } else {
-                tvEmptyStatus.setText(videoOnly ? "当前目录没有视频文件（可在顶部切换为「全部文件」）" : "此目录为空");
-            }
+            tvEmptyStatus.setText(videoOnly ? "当前目录没有视频文件（可在顶部切换为「全部文件」）" : "此目录为空");
             return;
         }
         tvEmptyStatus.setVisibility(View.GONE);
 
         int targetIdx = Math.min(Math.max(0, lastFocusedAdapterPos), visibleItems.size() - 1);
-        if (focusPreferredItem) {
+        if (focusPreferredItem && sortMode == CinemaPrefs.SORT_ADDED) targetIdx = 0;
+        else if (focusPreferredItem) {
             // Auto-focus the most recently watched episode in this folder!
             long latestTs = -1L;
             int resumeIdx = -1;
@@ -847,12 +855,6 @@ public final class BrowserActivity extends Activity {
                     focusList = true;
                     break;
                 }
-            }
-            if (restoreChildId != null && hasMorePages) {
-                tvEmptyStatus.setVisibility(View.VISIBLE);
-                tvEmptyStatus.setText("正在定位上次浏览的目录…");
-                loadNextPageIfNeeded();
-                return;
             }
             restoreChildId = null;
         }
@@ -978,7 +980,7 @@ public final class BrowserActivity extends Activity {
                 tvPrimaryBtnLabel.setText(info.episodeBadge.isEmpty() ? "立即播放" : ("播放 " + info.episodeBadge));
                 btnPlayRestart.setVisibility(View.GONE);
             }
-            btnPickVariant.setVisibility(MODE_XUNLEI.equals(mode) ? View.VISIBLE : View.GONE);
+            btnPickVariant.setVisibility(MODE_XUNLEI.equals(mode) && !PosterLibraryPath.iso(item.name) ? View.VISIBLE : View.GONE);
         } else {
             btnPlayPrimary.setVisibility(View.GONE);
             btnPlayRestart.setVisibility(View.GONE);
@@ -1027,46 +1029,24 @@ public final class BrowserActivity extends Activity {
             resumeMs = Math.max(0L, item.historyRow.optLong("position", 0L));
         }
 
-        if (MODE_LOCAL.equals(mode)) {
-            Intent play = new Intent(this, PlaybackActivity.class);
-            play.setData(Uri.parse(item.directUri));
-            play.putExtra("title", item.name);
-            play.putExtra("driveId", CoreBridge.DRIVE_LOCAL);
-            play.putExtra("fileId", item.id);
-            play.putExtra("positionMs", resumeMs);
-            if (item.directUri.startsWith("content:")) {
-                play.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            }
-            FolderMediaHelper.attachFolderPlaylist(play, item.id, item.name, siblings);
-            startActivity(play);
-            return;
-        }
-
-        // Cloud stream (Xunlei or Quark): resolve direct signed URL off main thread
-        LumaTheme.toast(this, "正在准备播放…");
+        if (!MODE_LOCAL.equals(mode)) LumaTheme.toast(this, "正在准备播放…");
         final long startPos = resumeMs;
         final int request = ++mediaRequest;
         LumaApp.runIo(() -> {
             try {
-                CoreBridge.ResolvedMedia rm = CoreBridge.resolveCloudMedia(
-                        getApplicationContext(), mode, item.id, item.space, preferredVariantLabel);
+                Intent play = PosterLibrary.buildPlayIntent(this, mode,
+                        new FolderMediaHelper.SiblingItem(item.id, item.name, item.space, item.directUri, false, item.size),
+                        siblings, startPos, preferredVariantLabel);
                 LumaApp.runMain(() -> {
                     if (request != mediaRequest || isFinishing() || isDestroyed()) return;
-                    Intent play = new Intent(this, PlaybackActivity.class);
-                    play.setData(Uri.parse(rm.url));
-                    play.putExtra("title", item.name);
-                    play.putExtra("driveId", mode);
-                    play.putExtra("fileId", item.id);
-                    play.putExtra("fileSpace", item.space);
-                    play.putExtra("userAgent", rm.userAgent);
-                    play.putExtra("variantLabel", rm.variantLabel);
-                    if (!rm.subtitleGcid.isEmpty()) play.putExtra("subtitleGcid", rm.subtitleGcid);
-                    play.putExtra("parallel", CinemaPrefs.parallelEnabled(this));
-                    play.putExtra("positionMs", startPos);
-
-                    FolderMediaHelper.attachFolderPlaylist(play, item.id, item.name, siblings);
-
                     startActivity(play);
+                });
+            } catch (PosterLibrary.UnindexedDisc missing) {
+                LumaApp.runMain(() -> {
+                    if (request != mediaRequest || isFinishing() || isDestroyed()) return;
+                    TvDialogs.showOptions(this, "蓝光镜像", "此 ISO 尚未验证为可播放的蓝光正片",
+                            java.util.Arrays.asList("扫描此目录并播放", "返回目录"), TvDialogs.NO_SELECTION,
+                            choice -> { if (choice == 0) startLibraryScan(item.id, startPos); });
                 });
             } catch (QuarkDrive.AuthExpiredException e) {
                 LumaApp.runMain(() -> {
@@ -1081,7 +1061,7 @@ public final class BrowserActivity extends Activity {
             } catch (Exception e) {
                 LumaApp.runMain(() -> {
                     if (request == mediaRequest) LumaTheme.toast(
-                            this, e.getMessage() == null ? "无法解析云盘播放链接" : e.getMessage());
+                            this, e.getMessage() == null ? "无法打开影片" : e.getMessage());
                 });
             }
         });
@@ -1116,10 +1096,6 @@ public final class BrowserActivity extends Activity {
                 });
             }
         });
-    }
-
-    private static final class XunleiUnauthedException extends java.io.IOException {
-        XunleiUnauthedException(String msg) { super(msg); }
     }
 
     // ---- Permissions & SAF ----
@@ -1168,17 +1144,46 @@ public final class BrowserActivity extends Activity {
             Uri treeUri = data.getData();
             try {
                 getContentResolver().takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } catch (Exception ignored) {
+            } catch (SecurityException e) {
+                LumaTheme.toast(this, "未能保存目录授权，请重新选择");
+                return;
             }
-            String seg = treeUri.getLastPathSegment();
-            CinemaPrefs.addSafFolder(this, TextUtils.isEmpty(seg) ? "本地目录" : seg, treeUri.toString());
-            loadFolder(false);
+            LumaApp.runIo(() -> {
+                String name = safFolderName(treeUri);
+                CinemaPrefs.addSafFolder(this, name, treeUri.toString());
+                LumaApp.runMain(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (getIntent().getBooleanExtra(EXTRA_PICK_LIBRARY, false)) {
+                        backStack.push(new Crumb(currentFolderId, currentFolderName, lastFocusedAdapterPos));
+                        currentFolderId = SAF_PREFIX + treeUri;
+                        currentFolderName = name;
+                        lastFocusedAdapterPos = 0;
+                    }
+                    loadFolder(false);
+                });
+            });
         }
+    }
+
+    private String safFolderName(Uri treeUri) {
+        Uri document = DocumentsContract.buildDocumentUriUsingTree(treeUri, DocumentsContract.getTreeDocumentId(treeUri));
+        try (Cursor c = getContentResolver().query(document,
+                new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && !TextUtils.isEmpty(c.getString(0))) return c.getString(0);
+        } catch (RuntimeException ignored) {
+            // Some document providers expose children but no metadata for the tree root.
+        }
+        String segment = treeUri.getLastPathSegment();
+        return TextUtils.isEmpty(segment) ? "本地目录" : segment;
     }
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (libraryScan != null) {
+                libraryScan.cancel();
+                return true;
+            }
             if (!backStack.isEmpty()) {
                 restoreChildId = currentFolderId;
                 Crumb prev = backStack.pop();
@@ -1387,6 +1392,9 @@ public final class BrowserActivity extends Activity {
                 h.tvStatus.setText(FolderMediaHelper.isSubtitleFilename(item.name) ? "字幕" : "");
             }
 
+            if (!item.specialAction && CinemaPrefs.browserSortMode(BrowserActivity.this) == CinemaPrefs.SORT_ADDED) {
+                h.tvSize.setText(item.addedAt > 0 ? entryDate.format(new Date(item.addedAt)) : "");
+            }
             h.frame.applyFocusVisuals(h.frame.isFocused(), false);
             h.frame.setFocusObserver((frame, hasFocus) -> {
                 if (hasFocus) {
@@ -1394,9 +1402,6 @@ public final class BrowserActivity extends Activity {
                     if (pos != RecyclerView.NO_POSITION && pos < visibleItems.size()) {
                         lastFocusedAdapterPos = pos;
                         updateDetailPane(visibleItems.get(pos));
-                        if (pos >= visibleItems.size() - 6) {
-                            loadNextPageIfNeeded();
-                        }
                     }
                 }
             });
@@ -1424,7 +1429,7 @@ public final class BrowserActivity extends Activity {
                     List<String> opts = new ArrayList<>();
                     opts.add("立即播放 / 断点续播");
                     opts.add("从头开始播放");
-                    if (MODE_XUNLEI.equals(mode)) opts.add("选择清晰度版本…");
+                    if (MODE_XUNLEI.equals(mode) && !PosterLibraryPath.iso(target.name)) opts.add("选择清晰度版本…");
                     if (target.historyRow != null) opts.add("清除此片观看进度");
                     TvDialogs.showOptions(BrowserActivity.this, "MEDIA OPTIONS · 影片操作", target.name, opts, TvDialogs.NO_SELECTION, idx -> {
                         String chosen = opts.get(idx);

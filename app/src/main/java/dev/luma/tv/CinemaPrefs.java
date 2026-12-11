@@ -21,8 +21,14 @@ public final class CinemaPrefs {
     public static final class SavedEntry {
         public final String title;
         public final String uri;
+        public final long addedAt;
 
         public SavedEntry(String title, String uri) {
+            this(title, uri, 0);
+        }
+
+        SavedEntry(String title, String uri, long addedAt) {
+            this.addedAt = addedAt;
             this.title = title == null ? "" : title;
             this.uri = uri == null ? "" : uri;
         }
@@ -200,13 +206,13 @@ public final class CinemaPrefs {
         prefs(c).edit().putInt("sub_pos_idx", Math.max(0, Math.min(2, idx))).apply();
     }
 
-    /** 0=智能剧集排序, 1=名称排序, 2=文件体积 */
+    static final int SORT_NAME = 1, SORT_ADDED = 2;
     public static int browserSortMode(Context c) {
-        return Math.max(0, Math.min(2, prefs(c).getInt("browser_sort_mode", 0)));
+        return prefs(c).getInt("browser_sort_mode", SORT_ADDED) == SORT_NAME ? SORT_NAME : SORT_ADDED;
     }
 
     public static void setBrowserSortMode(Context c, int mode) {
-        prefs(c).edit().putInt("browser_sort_mode", Math.max(0, Math.min(2, mode))).apply();
+        prefs(c).edit().putInt("browser_sort_mode", mode == SORT_NAME ? SORT_NAME : SORT_ADDED).apply();
     }
 
     public static List<SavedEntry> savedSafFolders(Context c) {
@@ -243,7 +249,7 @@ public final class CinemaPrefs {
                 JSONObject o = arr.optJSONObject(i);
                 if (o == null) continue;
                 String u = o.optString("uri", "");
-                if (!u.isEmpty()) out.add(new SavedEntry(o.optString("title", u), u));
+                if (!u.isEmpty()) out.add(new SavedEntry(o.optString("title", u), u, o.optLong("addedAt")));
             }
         } catch (Exception ignored) {
         }
@@ -254,10 +260,11 @@ public final class CinemaPrefs {
         if (uri == null || uri.trim().isEmpty()) return;
         String cleanUri = uri.trim();
         List<SavedEntry> list = readEntries(c, key);
+        long addedAt = System.currentTimeMillis();
         for (int i = list.size() - 1; i >= 0; i--) {
-            if (cleanUri.equals(list.get(i).uri)) list.remove(i);
+            if (cleanUri.equals(list.get(i).uri)) addedAt = list.remove(i).addedAt;
         }
-        list.add(0, new SavedEntry(title == null || title.trim().isEmpty() ? cleanUri : title.trim(), cleanUri));
+        list.add(0, new SavedEntry(title == null || title.trim().isEmpty() ? cleanUri : title.trim(), cleanUri, addedAt));
         while (list.size() > max) list.remove(list.size() - 1);
         writeEntries(c, key, list);
     }
@@ -275,7 +282,7 @@ public final class CinemaPrefs {
         JSONArray arr = new JSONArray();
         try {
             for (SavedEntry e : list) {
-                arr.put(new JSONObject().put("title", e.title).put("uri", e.uri));
+                arr.put(new JSONObject().put("title", e.title).put("uri", e.uri).put("addedAt", e.addedAt));
             }
         } catch (Exception ignored) {
         }

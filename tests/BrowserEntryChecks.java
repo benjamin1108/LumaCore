@@ -33,6 +33,11 @@ public final class BrowserEntryChecks {
         check("[家人]周末.照片", false, true, "[家人]周末.照片", "");
         check("Party.S01E01.2025.zh.srt", false, false, "Party.S01E01.2025.zh.srt", "");
         check("假期录像.mp4", true, false, "假期录像", "");
+        check("M.1931.1080p.mkv", true, false, "M", "1931 · 1080P");
+        check("1917.2019.2160p.mkv", true, false, "1917", "2019 · 4K");
+        check("Wonder.Woman.1984.(2020).2160p.mkv", true, false, "Wonder Woman 1984", "2020 · 4K");
+        check("02. V.H.S.2 [2013] 1080p.mkv", true, false, "V H S 2", "2013 · 1080P");
+        check("28.Years.Later.2025.2160p.mkv", true, false, "28 Years Later", "2025 · 4K");
         System.out.println("PASS catalog release titles, different versions, original names and ordinary folders");
     }
 }

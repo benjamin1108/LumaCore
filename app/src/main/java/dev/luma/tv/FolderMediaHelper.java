@@ -31,16 +31,33 @@ public final class FolderMediaHelper {
         public final String name;
         public final String space;
         public final String directUri;
+        public final String thumbnail;
+        final String scanParent;
         public final boolean directory;
-        public final long size;
+        public final long size, addedAt;
 
         public SiblingItem(String id, String name, String space, String directUri, boolean directory, long size) {
+            this(id, name, space, directUri, directory, size, "");
+        }
+
+        public SiblingItem(String id, String name, String space, String directUri, boolean directory, long size, String thumbnail) {
+            this(id, name, space, directUri, directory, size, thumbnail, "");
+        }
+        SiblingItem(String id, String name, String space, String directUri, boolean directory, long size,
+                    String thumbnail, String scanParent) {
+            this(id, name, space, directUri, directory, size, thumbnail, scanParent, 0);
+        }
+        SiblingItem(String id, String name, String space, String directUri, boolean directory, long size,
+                    String thumbnail, String scanParent, long addedAt) {
             this.id = id == null ? "" : id;
             this.name = name == null ? "" : name;
             this.space = space == null ? "" : space;
             this.directUri = directUri == null ? "" : directUri;
+            this.thumbnail = thumbnail == null ? "" : thumbnail;
+            this.scanParent = scanParent;
             this.directory = directory;
             this.size = size;
+            this.addedAt = Math.max(0, addedAt);
         }
     }
 
@@ -109,7 +126,7 @@ public final class FolderMediaHelper {
         if (name == null) return false;
         String lower = name.toLowerCase(Locale.ROOT);
         return lower.endsWith(".mkv") || lower.endsWith(".mp4") || lower.endsWith(".mov")
-                || lower.endsWith(".ts") || lower.endsWith(".m2ts") || lower.endsWith(".avi")
+                || lower.endsWith(".ts") || lower.endsWith(".m2ts") || lower.endsWith(".mts") || lower.endsWith(".avi")
                 || lower.endsWith(".webm") || lower.endsWith(".m4v") || lower.endsWith(".iso");
     }
 
@@ -136,7 +153,8 @@ public final class FolderMediaHelper {
         // 2. Collect and naturally sort all videos in this directory into an episode playlist
         List<SiblingItem> videos = new ArrayList<>();
         for (SiblingItem s : siblings) {
-            if (!s.directory && isVideoFilename(s.name)) {
+            // A raw ISO URI cannot be played by the ordinary file queue.
+            if (!s.directory && isVideoFilename(s.name) && !PosterLibraryPath.iso(s.name)) {
                 videos.add(s);
             }
         }
@@ -221,7 +239,21 @@ public final class FolderMediaHelper {
     }
 
     public static int compareEpisodeOrder(String a, String b) {
+        int left = numericBasename(a), right = numericBasename(b);
+        if (left >= 0 && right >= 0 && left != right) return Integer.compare(left, right);
         return compareEpisodeOrder(MediaTitleParser.parse(a), MediaTitleParser.parse(b));
+    }
+
+    static int numericBasename(String name) {
+        String stem = stripExtension(name);
+        if (stem.isEmpty() || stem.length() > 3) return -1;
+        int number = 0;
+        for (int i = 0; i < stem.length(); i++) {
+            char c = stem.charAt(i);
+            if (c < '0' || c > '9') return -1;
+            number = number * 10 + c - '0';
+        }
+        return number;
     }
 
     static int compareEpisodeOrder(MediaTitleParser.Info ia, MediaTitleParser.Info ib) {

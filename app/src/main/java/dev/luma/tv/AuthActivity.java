@@ -710,6 +710,7 @@ public final class AuthActivity extends Activity {
         Intent i = new Intent(this, BrowserActivity.class);
         i.putExtra(BrowserActivity.EXTRA_MODE,
                 isXunlei() ? BrowserActivity.MODE_XUNLEI : BrowserActivity.MODE_QUARK);
+        i.putExtra(BrowserActivity.EXTRA_PICK_LIBRARY, getIntent().getBooleanExtra(BrowserActivity.EXTRA_PICK_LIBRARY, false));
         startActivity(i);
         finish();
     }
