@@ -33,6 +33,7 @@ public final class CastService extends Service {
 
     private HandlerThread thread;
     private Handler worker;
+    private boolean stopping;
     private WifiManager.MulticastLock multicast;
     private MiniHttp http;
     private UpnpRenderer renderer;
@@ -137,12 +138,14 @@ public final class CastService extends Service {
             if (http == null) http = new MiniHttp(HTTP_PORT, renderer::handle);
             Ssdp.Link link = Ssdp.pick();
             if (link == null) {
-                CastSession.get().setRunning(true, name, "");
-            } else if (ssdp == null || !ssdp.address().equals(link.address.getHostAddress())) {
+                if (ssdp != null) ssdp.close();
+                ssdp = null;
+                publishAddress("");
+            } else if (ssdp == null || !ssdp.isBoundTo(link)) {
                 if (ssdp != null) ssdp.close();
                 String where = link.address.getHostAddress() + ":" + http.port();
                 ssdp = new Ssdp(link, renderer.uuid(), "http://" + where + "/description.xml");
-                CastSession.get().setRunning(true, name, where);
+                publishAddress(where);
                 Log.i(TAG, "Renderer available at " + where);
             }
         } catch (IOException | RuntimeException e) {
@@ -151,10 +154,14 @@ public final class CastService extends Service {
                 ssdp.close();
                 ssdp = null;
             }
-            CastSession.get().setRunning(true, name, "");
+            publishAddress("");
         }
         // Follow DHCP renewals and Wi-Fi/Ethernet switches.
-        if (worker != null) worker.postDelayed(this::bringUp, ssdp == null ? 5_000 : 15_000);
+        worker.postDelayed(this::bringUp, ssdp == null ? 5_000 : 15_000);
+    }
+
+    private synchronized void publishAddress(String where) {
+        if (!stopping) CastSession.get().setRunning(true, name, where);
     }
 
     public interface CastLauncher {
@@ -191,28 +198,21 @@ public final class CastService extends Service {
     }
 
     @Override
-    public void onDestroy() {
+    public synchronized void onDestroy() {
+        stopping = true;
         CastSession.get().setRunning(false, name, "");
-        Handler w = worker;
-        worker = null;
-        if (w != null) w.removeCallbacksAndMessages(null);
-        Ssdp s = ssdp;
-        MiniHttp h = http;
-        UpnpRenderer r = renderer;
-        WifiManager.MulticastLock m = multicast;
-        ssdp = null;
-        http = null;
-        renderer = null;
-        multicast = null;
-        HandlerThread t = thread;
-        // Send byebye off the main thread, then stop the worker.
-        new Thread(() -> {
-            if (s != null) s.close();
-            if (h != null) h.close();
-            if (r != null) r.close();
-            if (m != null && m.isHeld()) m.release();
-            if (t != null) t.quitSafely();
-        }, "luma-cast-stop").start();
+        worker.removeCallbacksAndMessages(null);
+        // Serialize teardown with any in-flight bringUp so all sockets and locks are released.
+        worker.post(() -> {
+            try {
+                if (ssdp != null) ssdp.close();
+                if (http != null) http.close();
+                if (renderer != null) renderer.close();
+                if (multicast != null && multicast.isHeld()) multicast.release();
+            } finally {
+                thread.quitSafely();
+            }
+        });
         super.onDestroy();
     }
 

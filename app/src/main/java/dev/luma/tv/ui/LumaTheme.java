@@ -12,9 +12,7 @@ import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.widget.FrameLayout;
-import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.widget.Toast;
 import dev.luma.tv.CinemaPrefs;
 
 /**
@@ -301,43 +299,8 @@ public final class LumaTheme {
         return palettes[h % palettes.length];
     }
 
-    /** Displays a clean theme-styled HUD notification toast suitable for 10-foot TV viewing. */
-    @SuppressWarnings("deprecation")
     public static void toast(Context context, String message) {
-        if (context == null || message == null || message.isEmpty()) return;
-        LumaTheme t = resolve(context);
-        LinearLayout box = new LinearLayout(context);
-        box.setOrientation(LinearLayout.HORIZONTAL);
-        box.setGravity(Gravity.CENTER_VERTICAL);
-        int padH = px(context, 30);
-        int padV = px(context, 16);
-        box.setPadding(padH, padV, padH, padV);
-
-        GradientDrawable bg = new GradientDrawable();
-        bg.setCornerRadius(pxf(context, t.isAurora() ? 999 : (t.isMonolith() ? 2 : 16)));
-        bg.setColor(t.isMonolith() ? 0xF2181816 : (t.isAurora() ? 0xEB13162B : 0xEB141418));
-        bg.setStroke(Math.max(1, px(context, 1.5f)), t.isMonolith() ? t.accent : (t.isAurora() ? 0x66818CF8 : 0x38FFFFFF));
-        box.setBackground(bg);
-
-        TextView dot = new TextView(context);
-        dot.setText("●");
-        applyTextPx(dot, context, 18);
-        dot.setTextColor(t.accent);
-        dot.setPadding(0, 0, px(context, 14), 0);
-        box.addView(dot);
-
-        TextView tv = new TextView(context);
-        tv.setText(message);
-        applyTextPx(tv, context, 25);
-        tv.setTypeface(TYPE_MEDIUM);
-        tv.setTextColor(t.textPrimary);
-        box.addView(tv);
-
-        Toast toast = new Toast(context.getApplicationContext());
-        toast.setDuration(Toast.LENGTH_SHORT);
-        toast.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, 0, px(context, 72));
-        toast.setView(box);
-        toast.show();
+        TvNotice.show(context, message);
     }
 
     /** Configures edge-to-edge immersive fullscreen TV flags on an Activity window. */

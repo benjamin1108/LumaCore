@@ -52,6 +52,8 @@ public final class LumaIcons {
     public static final int CHEVRON_RIGHT = 37;
     public static final int DOWNLOAD = 38;
     public static final int LOCK = 39;
+    public static final int REWIND = 40;
+    public static final int FAST_FORWARD = 41;
 
     private LumaIcons() {}
 
@@ -193,6 +195,20 @@ public final class LumaIcons {
                     path.lineTo(8.2f, 4.8f);
                     path.lineTo(12f, 7.4f);
                     c.drawPath(path, stroke);
+                    break;
+
+                case REWIND:
+                case FAST_FORWARD:
+                    if (iconId == REWIND) c.scale(-1f, 1f, 12f, 12f);
+                    path.moveTo(3f, 5f);
+                    path.lineTo(12f, 12f);
+                    path.lineTo(3f, 19f);
+                    path.close();
+                    path.moveTo(12f, 5f);
+                    path.lineTo(21f, 12f);
+                    path.lineTo(12f, 19f);
+                    path.close();
+                    c.drawPath(path, fill);
                     break;
 
                 case LIST:

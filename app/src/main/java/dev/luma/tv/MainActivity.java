@@ -13,6 +13,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
@@ -24,12 +25,13 @@ import dev.luma.tv.cast.CastSession;
 import dev.luma.tv.drive.QuarkDrive;
 import dev.luma.tv.drive.XunleiAuth;
 import dev.luma.tv.ui.AuroraBackdropView;
-import dev.luma.tv.ui.CinemaArtworkView;
 import dev.luma.tv.ui.LumaIcons;
 import dev.luma.tv.ui.LumaTheme;
 import dev.luma.tv.ui.TvDialogs;
 import dev.luma.tv.ui.TvFocusFrame;
+import dev.luma.tv.ui.TvNotice;
 import dev.luma.tv.ui.TvProgressBar;
+import dev.luma.tv.ui.TvPreferenceRow;
 import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -57,7 +59,6 @@ public final class MainActivity extends Activity implements CastSession.Listener
     private String historyFilterDrive = ""; // "" = all
 
     private AuroraBackdropView backdrop;
-    private CinemaArtworkView fullBleedHeroArt;
     private TextView tvClock;
     private TextView tvNetStatus;
     private FrameLayout contentHost;
@@ -66,6 +67,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
     private TextView tvCastCardSub;
     private boolean foreground = false;
     private boolean skipFirstResumeRender = false;
+    private int historyLaunchGeneration;
 
     private final Runnable clockTicker = new Runnable() {
         @Override
@@ -104,13 +106,14 @@ public final class MainActivity extends Activity implements CastSession.Listener
         if (theme == null || !theme.kind.id.equals(currentThemeId)) {
             rebuildShell(activeTab, true);
         } else {
-            renderActiveTab(true);
+            refreshActiveTab();
         }
     }
 
     @Override
     protected void onPause() {
         foreground = false;
+        historyLaunchGeneration++;
         CastSession.get().removeListener(this);
         LumaApp.MAIN.removeCallbacks(clockTicker);
         super.onPause();
@@ -126,16 +129,18 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
     private void refreshCastSubtitleInPlace() {
         if (tvCastCardSub == null) return;
-        String castAddr = CastSession.get().address();
-        boolean castOn = CastService.enabled(this);
-        tvCastCardSub.setText(!castOn ? "已关闭 · 点击开启"
-                : (TextUtils.isEmpty(castAddr) ? "正在启动局域网监听…" : ("等待投屏 · " + castAddr)));
+        tvCastCardSub.setText(castSourceStatus());
+    }
+
+    private String castSourceStatus() {
+        if (!CastService.enabled(this)) return "接收已关闭";
+        String address = CastSession.get().address();
+        return TextUtils.isEmpty(address) ? "正在启动接收" : address;
     }
 
     private void applyThemeAndRebuild(String nextThemeId, int focusTab, boolean focusThemeControl) {
+        TvNotice.dismiss(this);
         CinemaPrefs.setThemeId(this, nextThemeId);
-        LumaTheme next = LumaTheme.resolve(this);
-        LumaTheme.toast(this, "已切换至「" + next.kind.cnName + " " + next.kind.enName + "」主题");
         rebuildShell(focusTab, !focusThemeControl);
         if (focusThemeControl && btnQuickTheme != null) {
             btnQuickTheme.post(btnQuickTheme::requestFocus);
@@ -153,11 +158,6 @@ public final class MainActivity extends Activity implements CastSession.Listener
         backdrop = new AuroraBackdropView(this, theme);
         root.addView(backdrop, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        // Full-bleed cinema hero layer used on Home tab for Obsidian & Aurora
-        fullBleedHeroArt = new CinemaArtworkView(this, theme);
-        root.addView(fullBleedHeroArt, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, LumaTheme.px(this, 680), Gravity.TOP));
 
         int padX = LumaTheme.px(this, 96);
         int padTop = LumaTheme.px(this, 46);
@@ -306,6 +306,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
         contentHost = new FrameLayout(this);
         contentHost.setClipChildren(false);
         contentHost.setClipToPadding(false);
+        clipViewport(contentHost);
         LinearLayout.LayoutParams hostLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         hostLp.topMargin = LumaTheme.px(this, 18);
@@ -322,9 +323,17 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
     private void switchTab(int nextTab, boolean focusBody) {
         if (activeTab == nextTab && contentHost.getChildCount() > 0) return;
+        TvNotice.dismiss(this);
+        historyLaunchGeneration++;
         activeTab = nextTab;
         syncNavTabSelection();
         renderActiveTab(focusBody);
+    }
+
+    private static void clipViewport(View viewport) {
+        // Allow focus animations inside the viewport, while keeping scrolled content off the nav bar.
+        viewport.setOutlineProvider(ViewOutlineProvider.BOUNDS);
+        viewport.setClipToOutline(true);
     }
 
     private void syncNavTabSelection() {
@@ -354,26 +363,39 @@ public final class MainActivity extends Activity implements CastSession.Listener
     }
 
     private void renderActiveTab(boolean requestInitialFocus) {
+        renderActiveTab(requestInitialFocus, null);
+    }
+
+    private void refreshActiveTab() {
+        View focused = contentHost.findFocus();
+        // A dialog selection, preference change or child activity may refresh the rows in place.
+        // Keep the remote on the same action even if playback has reordered the history strip.
+        renderActiveTab(true, focused == null ? null : focused.getTag());
+    }
+
+    private void renderActiveTab(boolean requestInitialFocus, Object previousFocusTag) {
         if (contentHost == null) return;
+        tvCastCardSub = null;
         contentHost.removeAllViews();
         View initialFocus = null;
         switch (activeTab) {
             case TAB_LIBRARY:
-                fullBleedHeroArt.setVisibility(View.GONE);
                 initialFocus = buildLibraryTab();
                 break;
             case TAB_HISTORY:
-                fullBleedHeroArt.setVisibility(View.GONE);
                 initialFocus = buildHistoryTab();
                 break;
             case TAB_SETTINGS:
-                fullBleedHeroArt.setVisibility(View.GONE);
                 initialFocus = buildSettingsTab();
                 break;
             case TAB_HOME:
             default:
                 initialFocus = buildHomeTab();
                 break;
+        }
+        if (previousFocusTag != null) {
+            View previous = contentHost.findViewWithTag(previousFocusTag);
+            if (previous != null) initialFocus = previous;
         }
         if (requestInitialFocus && initialFocus != null) {
             final View target = initialFocus;
@@ -395,39 +417,44 @@ public final class MainActivity extends Activity implements CastSession.Listener
                 : (heroInfo.cleanTitle.isEmpty() ? heroRawName : heroInfo.cleanTitle);
 
         backdrop.transitionToSeed(heroClean);
-        if (theme.isMonolith()) {
-            fullBleedHeroArt.setVisibility(View.GONE);
-        } else {
-            fullBleedHeroArt.setVisibility(View.VISIBLE);
-            fullBleedHeroArt.configure(heroClean, theme, false, true, 0f);
-        }
 
         LinearLayout home = new LinearLayout(this);
         home.setOrientation(LinearLayout.VERTICAL);
         home.setClipChildren(false);
         home.setClipToPadding(false);
+        int heroInset = LumaTheme.px(this, 10);
+        home.setPadding(heroInset, heroInset, heroInset, 0);
 
-        // ---- 1. Hero Showcase ----
-        final TvFocusFrame primaryHeroBtn;
-        if (theme.isMonolith()) {
-            primaryHeroBtn = buildMonolithHero(home, heroRow, heroInfo, heroClean);
-        } else {
-            primaryHeroBtn = buildCinemaHero(home, heroRow, heroInfo, heroClean);
-        }
-
-        home.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1f));
+        TvFocusFrame primaryHeroBtn = buildHomeHero(home, heroRow, heroInfo, heroClean);
 
         // ---- 2. Continue Watching Horizontal Row (when history exists) ----
-        if (!history.isEmpty()) {
-            LinearLayout secHeader = createSectionHeader(
-                    theme.isMonolith() ? "02 / CONTINUE / 继续观看" : "继续观看",
-                    theme.isMonolith() ? (String.format(Locale.US, "%02d ITEMS", history.size())) : ("共 " + history.size() + " 部"));
+        if (history.size() > 1) {
+            LinearLayout secHeader = createSectionHeader("最近观看", "");
+            secHeader.setClipChildren(false);
+            secHeader.setClipToPadding(false);
+            TvFocusFrame allHistory = new TvFocusFrame(this, theme, TvFocusFrame.Style.BUTTON, theme.buttonRadiusPx);
+            allHistory.setId(View.generateViewId());
+            allHistory.setTag("history:all");
+            allHistory.setSurfaceColors(0, 0);
+            TextView allLabel = new TextView(this);
+            allLabel.setText("全部历史  ›");
+            LumaTheme.applyTextPx(allLabel, this, 24);
+            allLabel.setTypeface(LumaTheme.TYPE_MEDIUM);
+            allLabel.setGravity(Gravity.CENTER);
+            int linkPad = LumaTheme.px(this, 16);
+            allLabel.setPadding(linkPad, 0, linkPad, 0);
+            allHistory.bindText(allLabel, theme.textPrimary);
+            allHistory.addView(allLabel);
+            allHistory.setOnClickListener(v -> switchTab(TAB_HISTORY, true));
+            secHeader.addView(allHistory, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(this, 48)));
             LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            shLp.bottomMargin = LumaTheme.px(this, 14);
+            shLp.bottomMargin = LumaTheme.px(this, 4);
             home.addView(secHeader, shLp);
 
             HorizontalScrollView hScroll = new HorizontalScrollView(this);
+            clipViewport(hScroll);
             hScroll.setHorizontalScrollBarEnabled(false);
             hScroll.setClipChildren(false);
             hScroll.setClipToPadding(false);
@@ -436,111 +463,77 @@ public final class MainActivity extends Activity implements CastSession.Listener
             strip.setOrientation(LinearLayout.HORIZONTAL);
             strip.setClipChildren(false);
             strip.setClipToPadding(false);
-            strip.setPadding(LumaTheme.px(this, 6), LumaTheme.px(this, 8), LumaTheme.px(this, 24), LumaTheme.px(this, 10));
+            strip.setPadding(LumaTheme.px(this, 14), LumaTheme.px(this, 8), LumaTheme.px(this, 14), LumaTheme.px(this, 10));
 
-            int limit = Math.min(12, history.size());
-            for (int i = 0; i < limit; i++) {
+            int limit = Math.min(13, history.size());
+            for (int i = 1; i < limit; i++) {
                 JSONObject row = history.get(i);
-                TvFocusFrame card = createHistoryCard(row, i + 1);
+                TvFocusFrame card = createHistoryCard(row);
+                if (i == Math.min(4, limit - 1)) {
+                    card.setId(View.generateViewId());
+                    card.setNextFocusUpId(allHistory.getId());
+                    allHistory.setNextFocusDownId(card.getId());
+                }
                 LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                        LumaTheme.px(this, 396), LumaTheme.px(this, 196));
+                        LumaTheme.px(this, 396), LumaTheme.px(this, 170));
                 clp.rightMargin = LumaTheme.px(this, 24);
                 strip.addView(card, clp);
             }
 
-            if (history.size() > 3) {
-                TvFocusFrame allCard = new TvFocusFrame(this, theme, TvFocusFrame.Style.CARD, theme.cardRadiusPx);
-                allCard.setSurfaceColors(theme.surface, theme.surfaceBorder);
-                LinearLayout inner = new LinearLayout(this);
-                inner.setOrientation(LinearLayout.VERTICAL);
-                inner.setGravity(Gravity.CENTER);
-                ImageView iv = new ImageView(this);
-                iv.setImageDrawable(LumaIcons.get(LumaIcons.HISTORY, theme.textPrimary));
-                int isz = LumaTheme.px(this, 36);
-                inner.addView(iv, new LinearLayout.LayoutParams(isz, isz));
-                TextView t1 = new TextView(this);
-                t1.setText("全部历史");
-                LumaTheme.applyTextPx(t1, this, 24);
-                t1.setTypeface(LumaTheme.TYPE_BOLD);
-                t1.setTextColor(theme.textPrimary);
-                t1.setPadding(0, LumaTheme.px(this, 12), 0, LumaTheme.px(this, 4));
-                inner.addView(t1);
-                TextView t2 = new TextView(this);
-                t2.setText("共 " + history.size() + " 部");
-                LumaTheme.applyTextPx(t2, this, 20);
-                t2.setTextColor(theme.textTertiary);
-                inner.addView(t2);
-                allCard.addView(inner);
-                allCard.setOnClickListener(v -> switchTab(TAB_HISTORY, true));
-                strip.addView(allCard, new LinearLayout.LayoutParams(
-                        LumaTheme.px(this, 200), LumaTheme.px(this, 196)));
-            }
 
             hScroll.addView(strip);
             LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rowLp.bottomMargin = LumaTheme.px(this, 20);
+            rowLp.bottomMargin = LumaTheme.px(this, 24);
             home.addView(hScroll, rowLp);
         }
 
         // ---- 3. Library Sources Row ----
-        LinearLayout libHeader = createSectionHeader(
-                theme.isMonolith() ? (history.isEmpty() ? "02 / LIBRARY / 片库来源" : "03 / LIBRARY / 片库来源") : "片库来源",
-                theme.isMonolith() ? "05 SOURCES" : "云盘 · 本地 · 串流 · 投屏");
+        LinearLayout libHeader = createSectionHeader("片库来源", "");
         LinearLayout.LayoutParams lhLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lhLp.bottomMargin = LumaTheme.px(this, 14);
         home.addView(libHeader, lhLp);
 
-        HorizontalScrollView srcScroll = new HorizontalScrollView(this);
-        srcScroll.setHorizontalScrollBarEnabled(false);
-        srcScroll.setClipChildren(false);
-        srcScroll.setClipToPadding(false);
-
         LinearLayout srcRow = new LinearLayout(this);
         srcRow.setOrientation(LinearLayout.HORIZONTAL);
         srcRow.setClipChildren(false);
         srcRow.setClipToPadding(false);
-        srcRow.setPadding(LumaTheme.px(this, 6), LumaTheme.px(this, 6), LumaTheme.px(this, 24), LumaTheme.px(this, 6));
+        srcRow.setPadding(0, LumaTheme.px(this, 6), 0, LumaTheme.px(this, 6));
 
         XunleiAuth.Session xl = XunleiAuth.loadSession(this);
         String xlSub = xl != null
-                ? ((TextUtils.isEmpty(xl.displayName) ? "已授权用户" : xl.displayName) + " · 已登录")
-                : "扫码连接 · 多清晰度直链";
+                ? (TextUtils.isEmpty(xl.displayName) ? "已登录" : "已登录 · " + xl.displayName)
+                : "连接账号";
         srcRow.addView(createSourceCard("迅雷云盘", xlSub, LumaIcons.XUNLEI, 0xFF2563EB, "远岸",
                 () -> openCloudOrAuth(CoreBridge.DRIVE_XUNLEI)), sourceCardLp());
 
         QuarkDrive.Session qk = QuarkDrive.loadSession(this);
         String qkSub = qk != null
-                ? ((TextUtils.isEmpty(qk.displayName) ? "已授权用户" : qk.displayName) + " · 已登录")
-                : "扫码连接 · 4K 原画直链";
+                ? (TextUtils.isEmpty(qk.displayName) ? "已登录" : "已登录 · " + qk.displayName)
+                : "连接账号";
         srcRow.addView(createSourceCard("夸克网盘", qkSub, LumaIcons.QUARK, 0xFF7C3AED, "雾港",
                 () -> openCloudOrAuth(CoreBridge.DRIVE_QUARK)), sourceCardLp());
 
         int volCount = countLocalVolumes();
-        srcRow.addView(createSourceCard("本地影库 · USB", volCount + " 个存储源 · 自动匹配字幕", LumaIcons.STORAGE, 0xFF0D9488, "长夜将尽",
+        srcRow.addView(createSourceCard("本地与 USB", volCount + " 个存储源", LumaIcons.STORAGE, 0xFF0D9488, "长夜将尽",
                 () -> startActivity(new Intent(this, BrowserActivity.class)
                         .putExtra(BrowserActivity.EXTRA_MODE, BrowserActivity.MODE_LOCAL))), sourceCardLp());
 
         int streamCount = CinemaPrefs.savedStreams(this).size();
-        srcRow.addView(createSourceCard("网络串流 · 直链",
-                streamCount > 0 ? ("已存 " + streamCount + " 条直链 / HLS") : "输入 HTTP / M3U8 / MPD",
+        srcRow.addView(createSourceCard("网络串流",
+                streamCount > 0 ? ("已收藏 " + streamCount + " 条地址") : "输入播放地址",
                 LumaIcons.STREAM, 0xFFD97706, "深空回响",
                 this::promptPlayStreamUrl), sourceCardLp());
 
-        String castAddr = CastSession.get().address();
-        boolean castOn = CastService.enabled(this);
-        String castSub = !castOn ? "已关闭 · 点击开启"
-                : (TextUtils.isEmpty(castAddr) ? "正在启动局域网监听…" : ("等待投屏 · " + castAddr));
         TextView[] castSubOut = new TextView[1];
         LinearLayout.LayoutParams lastLp = sourceCardLp();
         lastLp.rightMargin = 0;
-        srcRow.addView(createSourceCard("投屏接收", castSub, LumaIcons.CAST, 0xFFDB2777, "白鲸之歌",
+        srcRow.addView(createSourceCard("投屏接收", castSourceStatus(), LumaIcons.CAST, 0xFFDB2777, "白鲸之歌",
                 () -> startActivity(new Intent(this, CastStudioActivity.class)), castSubOut), lastLp);
         tvCastCardSub = castSubOut[0];
 
-        srcScroll.addView(srcRow);
-        home.addView(srcScroll, new LinearLayout.LayoutParams(
+        home.addView(srcRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         contentHost.addView(home, new FrameLayout.LayoutParams(
@@ -550,242 +543,112 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
     private LinearLayout.LayoutParams sourceCardLp() {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LumaTheme.px(this, 360), LumaTheme.px(this, 108));
+                0, LumaTheme.px(this, 108), 1f);
         lp.rightMargin = LumaTheme.px(this, 22);
         return lp;
     }
 
-    private TvFocusFrame buildCinemaHero(
-            LinearLayout parent, JSONObject heroRow, MediaTitleParser.Info info, String cleanTitle) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setClipChildren(false);
-        box.setClipToPadding(false);
-        LinearLayout.LayoutParams boxLp = new LinearLayout.LayoutParams(
-                LumaTheme.px(this, 1060), ViewGroup.LayoutParams.WRAP_CONTENT);
-        boxLp.topMargin = LumaTheme.px(this, 14);
+    private TvFocusFrame buildHomeHero(
+            LinearLayout home, JSONObject row, MediaTitleParser.Info info, String title) {
+        FrameLayout stage = new FrameLayout(this);
+        stage.setClipChildren(false);
+        stage.setClipToPadding(false);
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1);
+        hp.bottomMargin = LumaTheme.px(this, 12);
+        home.addView(stage, hp);
+        stage.addView(new HomeArtworkView(this, theme, title, row, true),
+                new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout hero = new LinearLayout(this);
+        hero.setOrientation(LinearLayout.VERTICAL);
+        hero.setGravity(Gravity.CENTER_VERTICAL);
+        hero.setClipChildren(false);
+        hero.setClipToPadding(false);
+        int inset = LumaTheme.px(this, 14);
+        hero.setPadding(inset, LumaTheme.px(this, 12), inset, LumaTheme.px(this, 12));
+        stage.addView(hero, new FrameLayout.LayoutParams(
+                LumaTheme.px(this, 1000), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START));
 
-        TextView kicker = new TextView(this);
-        if (heroRow != null) {
-            String src = CoreBridge.historySourceLabel(heroRow);
-            int pct = Math.round(CoreBridge.historyProgressRatio(heroRow) * 100f);
-            kicker.setText((theme.isAurora() ? "● 继续观看  ·  " : "— CONTINUE WATCHING  ·  ") + src + "  ·  已看 " + pct + "%");
-        } else {
-            kicker.setText(theme.isAurora() ? "● 4K PARALLEL ENGINE  ·  6 线程原画加速引擎已就绪" : "— LUMACORE 4K CINEMA  ·  原画云盘直链影院");
+        TextView source = new TextView(this);
+        source.setText(row == null ? "开始观看" : "上次播放  ·  " + CoreBridge.historySourceLabel(row));
+        LumaTheme.applyTextPx(source, this, 23);
+        source.setTextColor(theme.textSecondary);
+        hero.addView(source);
+
+        TextView heading = new TextView(this);
+        heading.setText(row == null ? "选择片源" : title);
+        LumaTheme.applyTextPx(heading, this, theme.isMonolith() ? 76 : 78);
+        heading.setTypeface(LumaTheme.TYPE_BOLD);
+        heading.setTextColor(theme.textPrimary);
+        heading.setMaxLines(2);
+        heading.setEllipsize(TextUtils.TruncateAt.END);
+        heading.setPadding(0, LumaTheme.px(this, 10), 0, LumaTheme.px(this, 10));
+        hero.addView(heading);
+
+        LinearLayout details = new LinearLayout(this);
+        details.setGravity(Gravity.CENTER_VERTICAL);
+        List<String> metadata = new ArrayList<>();
+        if (!info.episodeBadge.isEmpty()) metadata.add(info.episodeBadge);
+        if (!info.year.isEmpty()) metadata.add(info.year);
+        if (row == null || !metadata.isEmpty()) {
+            TextView detail = new TextView(this);
+            detail.setText(row == null ? "打开本地影片，或连接你的网盘。" : TextUtils.join("  ·  ", metadata));
+            LumaTheme.applyTextPx(detail, this, 24);
+            detail.setTextColor(theme.textSecondary);
+            detail.setPadding(0, 0, LumaTheme.px(this, 18), 0);
+            details.addView(detail);
         }
-        LumaTheme.applyTextPx(kicker, this, 21);
-        kicker.setTypeface(LumaTheme.TYPE_MEDIUM);
-        kicker.setLetterSpacing(0.08f);
-        kicker.setTextColor(theme.isAurora() ? 0xFF99F6E4 : theme.textSecondary);
-        box.addView(kicker);
-
-        TextView title = new TextView(this);
-        title.setText(cleanTitle);
-        LumaTheme.applyTextPx(title, this, heroRow != null ? 82 : 76);
-        title.setTypeface(LumaTheme.TYPE_BOLD);
-        title.setTextColor(theme.textPrimary);
-        title.setMaxLines(1);
-        title.setEllipsize(TextUtils.TruncateAt.END);
-        title.setPadding(0, LumaTheme.px(this, 6), 0, LumaTheme.px(this, 8));
-        box.addView(title);
-
-        // Subtitle + Spec Badges Row
-        LinearLayout metaLine = new LinearLayout(this);
-        metaLine.setOrientation(LinearLayout.HORIZONTAL);
-        metaLine.setGravity(Gravity.CENTER_VERTICAL);
-
-        TextView subInfo = new TextView(this);
-        if (heroRow != null) {
-            List<String> parts = new ArrayList<>();
-            if (!info.episodeBadge.isEmpty()) parts.add(info.episodeBadge);
-            if (!info.year.isEmpty()) parts.add(info.year);
-            parts.add(CoreBridge.historySourceLabel(heroRow));
-            subInfo.setText(TextUtils.join("  ·  ", parts));
-        } else {
-            subInfo.setText("迅雷云盘  ·  夸克网盘  ·  本地 USB  ·  零重载字幕  ·  DLNA 投屏");
+        if (row != null) {
+            for (int i = 0; i < Math.min(3, info.specs.size()); i++) {
+                LinearLayout.LayoutParams badge = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                badge.rightMargin = LumaTheme.px(this, 8);
+                details.addView(theme.createSpecBadge(this, info.specs.get(i), false), badge);
+            }
         }
-        LumaTheme.applyTextPx(subInfo, this, 25);
-        subInfo.setTypeface(LumaTheme.TYPE_MEDIUM);
-        subInfo.setTextColor(theme.textSecondary);
-        subInfo.setPadding(0, 0, LumaTheme.px(this, 18), 0);
-        metaLine.addView(subInfo);
+        if (details.getChildCount() > 0) hero.addView(details);
 
-        List<String> specs = heroRow != null && !info.specs.isEmpty()
-                ? info.specs
-                : Arrays.asList("4K", "Dolby Vision", "HDR", "Atmos");
-        for (int i = 0; i < Math.min(4, specs.size()); i++) {
-            TextView b = theme.createSpecBadge(this, specs.get(i), i == 0);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+        if (row != null && row.optLong("duration") > 0L) {
+            LinearLayout progress = new LinearLayout(this);
+            progress.setGravity(Gravity.CENTER_VERTICAL);
+            TvProgressBar track = new TvProgressBar(this, theme);
+            track.setRatio(CoreBridge.historyProgressRatio(row));
+            LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
+                    LumaTheme.px(this, 238), LumaTheme.px(this, 5));
+            tp.rightMargin = LumaTheme.px(this, 16);
+            progress.addView(track, tp);
+            TextView time = new TextView(this);
+            time.setText(CoreBridge.formatTime(row.optLong("position")) + "  /  "
+                    + CoreBridge.formatTime(row.optLong("duration")));
+            LumaTheme.applyTextPx(time, this, 23);
+            LumaTheme.applyTabularNums(time);
+            time.setTextColor(theme.textSecondary);
+            progress.addView(time);
+            LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            blp.rightMargin = LumaTheme.px(this, 8);
-            metaLine.addView(b, blp);
+            pp.topMargin = LumaTheme.px(this, 18);
+            hero.addView(progress, pp);
         }
-        box.addView(metaLine);
 
-        TextView desc = new TextView(this);
-        desc.setText(heroRow != null
-                ? heroRow.optString("title", "")
-                : "连接你的迅雷云盘或夸克网盘，6 线程并行预读无损 4K 原盘直链，自动匹配同目录外挂字幕并加密保存跨源观看进度。");
-        LumaTheme.applyTextPx(desc, this, 23);
-        desc.setTextColor(theme.textSecondary);
-        desc.setMaxLines(2);
-        desc.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        desc.setPadding(0, LumaTheme.px(this, 12), 0, LumaTheme.px(this, 22));
-        box.addView(desc);
-
-        // Hero Action Buttons
         LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
         actions.setClipChildren(false);
         actions.setClipToPadding(false);
-
-        TvFocusFrame primaryBtn = buildHeroActionButtons(actions, heroRow, info);
-        box.addView(actions);
-        parent.addView(box, boxLp);
-        return primaryBtn;
-    }
-
-    private TvFocusFrame buildMonolithHero(
-            LinearLayout parent, JSONObject heroRow, MediaTitleParser.Info info, String cleanTitle) {
-        LinearLayout split = new LinearLayout(this);
-        split.setOrientation(LinearLayout.HORIZONTAL);
-        split.setGravity(Gravity.CENTER_VERTICAL);
-        split.setClipChildren(false);
-        split.setClipToPadding(false);
-        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        spLp.topMargin = LumaTheme.px(this, 8);
-
-        // Left Editorial Column
-        LinearLayout left = new LinearLayout(this);
-        left.setOrientation(LinearLayout.VERTICAL);
-        left.setClipChildren(false);
-        left.setClipToPadding(false);
-        LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.18f);
-        leftLp.rightMargin = LumaTheme.px(this, 48);
-
-        TextView kicker = new TextView(this);
-        kicker.setText(heroRow != null
-                ? ("01 / LATEST / 最近播放  ·  " + CoreBridge.historySourceLabel(heroRow))
-                : "01 / SYSTEM READY / 流光 4K 原画引擎");
-        LumaTheme.applyTextPx(kicker, this, 20);
-        kicker.setTypeface(LumaTheme.TYPE_MEDIUM);
-        kicker.setLetterSpacing(0.14f);
-        kicker.setTextColor(theme.textTertiary);
-        left.addView(kicker);
-
-        LinearLayout numAndTitle = new LinearLayout(this);
-        numAndTitle.setOrientation(LinearLayout.HORIZONTAL);
-        numAndTitle.setGravity(Gravity.CENTER_VERTICAL);
-        numAndTitle.setPadding(0, LumaTheme.px(this, 6), 0, LumaTheme.px(this, 10));
-
-        TextView bigNum = new TextView(this);
-        int dispNum = (heroRow != null && info.episodeNumber > 0) ? info.episodeNumber : 1;
-        bigNum.setText(String.format(Locale.US, "%02d", dispNum));
-        LumaTheme.applyTextPx(bigNum, this, 142);
-        bigNum.setTypeface(LumaTheme.TYPE_LIGHT);
-        LumaTheme.applyTabularNums(bigNum);
-        bigNum.setTextColor(theme.textPrimary);
-        bigNum.setPadding(0, 0, LumaTheme.px(this, 32), 0);
-        numAndTitle.addView(bigNum);
-
-        LinearLayout titleStack = new LinearLayout(this);
-        titleStack.setOrientation(LinearLayout.VERTICAL);
-
-        TextView title = new TextView(this);
-        title.setText(cleanTitle);
-        LumaTheme.applyTextPx(title, this, 68);
-        title.setTypeface(LumaTheme.TYPE_BOLD);
-        title.setTextColor(theme.textPrimary);
-        title.setMaxLines(1);
-        title.setEllipsize(TextUtils.TruncateAt.END);
-        titleStack.addView(title);
-
-        LinearLayout badgeRow = new LinearLayout(this);
-        badgeRow.setOrientation(LinearLayout.HORIZONTAL);
-        badgeRow.setPadding(0, LumaTheme.px(this, 10), 0, 0);
-        List<String> specs = heroRow != null && !info.specs.isEmpty()
-                ? info.specs
-                : Arrays.asList("4K", "DOLBY VISION", "HDR", "ATMOS");
-        for (int i = 0; i < Math.min(4, specs.size()); i++) {
-            TextView b = theme.createSpecBadge(this, specs.get(i), i == 0);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            blp.rightMargin = LumaTheme.px(this, 8);
-            badgeRow.addView(b, blp);
-        }
-        titleStack.addView(badgeRow);
-        numAndTitle.addView(titleStack);
-        left.addView(numAndTitle);
-
-        TextView desc = new TextView(this);
-        desc.setText(heroRow != null
-                ? heroRow.optString("title", "")
-                : "6 线程 HTTP Range 并行直链预读 · 同目录外挂字幕零重载偏移 · 迅雷与夸克原生加密会话。");
-        LumaTheme.applyTextPx(desc, this, 23);
-        desc.setTextColor(theme.textSecondary);
-        desc.setSingleLine(true);
-        desc.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        desc.setPadding(0, 0, 0, LumaTheme.px(this, 20));
-        left.addView(desc);
-
-        LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setClipChildren(false);
-        actions.setClipToPadding(false);
-        TvFocusFrame primaryBtn = buildHeroActionButtons(actions, heroRow, info);
-        left.addView(actions);
-        split.addView(left, leftLp);
-
-        // Right Monochrome Viewfinder Frame
-        LinearLayout right = new LinearLayout(this);
-        right.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(
-                LumaTheme.px(this, 620), ViewGroup.LayoutParams.WRAP_CONTENT);
-
-        CinemaArtworkView vf = new CinemaArtworkView(this, theme);
-        vf.configure(cleanTitle, theme, true, false, 2f);
-        right.addView(vf, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, LumaTheme.px(this, 250)));
-
-        TvProgressBar vfBar = new TvProgressBar(this, theme);
-        vfBar.setRatio(heroRow != null ? CoreBridge.historyProgressRatio(heroRow) : 0.62f);
-        LinearLayout.LayoutParams vbLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, LumaTheme.px(this, 3));
-        vbLp.topMargin = LumaTheme.px(this, 10);
-        right.addView(vfBar, vbLp);
-
-        TextView fig = new TextView(this);
-        if (heroRow != null) {
-            long pos = heroRow.optLong("position", 0L);
-            long dur = heroRow.optLong("duration", 0L);
-            int pct = Math.round(CoreBridge.historyProgressRatio(heroRow) * 100f);
-            fig.setText("FIG.01 / " + (info.episodeBadge.isEmpty() ? "FEATURE" : info.episodeBadge)
-                    + "    " + CoreBridge.formatTime(pos) + " / " + CoreBridge.formatTime(dur) + " / " + pct + "%");
-        } else {
-            fig.setText("FIG.01 / LUMACORE 1.0  ·  6-THREAD RANGE  ·  32MB RING CACHE");
-        }
-        LumaTheme.applyTextPx(fig, this, 19);
-        fig.setTypeface(LumaTheme.TYPE_MONO);
-        fig.setTextColor(theme.textSecondary);
-        fig.setPadding(0, LumaTheme.px(this, 8), 0, 0);
-        right.addView(fig);
-
-        split.addView(right, rightLp);
-        parent.addView(split, spLp);
-        return primaryBtn;
+        ap.topMargin = LumaTheme.px(this, 22);
+        hero.addView(actions, ap);
+        return buildHeroActionButtons(actions, row);
     }
 
-    private TvFocusFrame buildHeroActionButtons(
-            LinearLayout actions, JSONObject heroRow, MediaTitleParser.Info info) {
+    private TvFocusFrame buildHeroActionButtons(LinearLayout actions, JSONObject heroRow) {
         if (heroRow != null) {
-            long rem = Math.max(0L, heroRow.optLong("duration") - heroRow.optLong("position"));
-            String epTag = info.episodeBadge.isEmpty() ? "" : (" " + info.episodeBadge);
-            String label = CoreBridge.historyIsCompleted(heroRow)
-                    ? ("再次播放" + epTag)
-                    : ("继续播放" + epTag + (rem > 0 ? "  ·  剩余 " + CoreBridge.formatTime(rem) : ""));
-
-            TvFocusFrame btnResume = createHeroButton(label, LumaIcons.PLAY, true);
+            boolean finished = CoreBridge.historyIsCompleted(heroRow);
+            TvFocusFrame btnResume = createHeroButton(finished ? "再次播放" : "继续播放", LumaIcons.PLAY, true);
+            btnResume.setOnLongClickListener(v -> {
+                showHistoryContextMenu(heroRow);
+                return true;
+            });
             btnResume.setOnClickListener(v -> launchHistoryRow(heroRow, false));
             LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(this, 70));
@@ -809,14 +672,14 @@ public final class MainActivity extends Activity implements CastSession.Listener
             }
             return btnResume;
         } else {
-            TvFocusFrame btnQuark = createHeroButton("连接夸克网盘", LumaIcons.QUARK, true);
+            TvFocusFrame btnQuark = createHeroButton("夸克网盘", LumaIcons.QUARK, true);
             btnQuark.setOnClickListener(v -> openCloudOrAuth(CoreBridge.DRIVE_QUARK));
             LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(this, 70));
             lp1.rightMargin = LumaTheme.px(this, 16);
             actions.addView(btnQuark, lp1);
 
-            TvFocusFrame btnXl = createHeroButton("连接迅雷云盘", LumaIcons.XUNLEI, false);
+            TvFocusFrame btnXl = createHeroButton("迅雷云盘", LumaIcons.XUNLEI, false);
             btnXl.setOnClickListener(v -> openCloudOrAuth(CoreBridge.DRIVE_XUNLEI));
             LinearLayout.LayoutParams lp2 = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(this, 70));
@@ -833,6 +696,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
     private TvFocusFrame createHeroButton(String label, int iconId, boolean primary) {
         TvFocusFrame btn = new TvFocusFrame(this, theme, TvFocusFrame.Style.BUTTON, theme.buttonRadiusPx);
+        btn.setTag("action:" + label);
         btn.setPrimaryAction(primary);
         btn.setSurfaceColors(primary ? 0x2AFFFFFF : theme.surface, theme.surfaceBorder);
 
@@ -889,133 +753,65 @@ public final class MainActivity extends Activity implements CastSession.Listener
         return row;
     }
 
-    private TvFocusFrame createHistoryCard(JSONObject row, int index1Based) {
+    private TvFocusFrame createHistoryCard(JSONObject row) {
         String rawTitle = row.optString("title", "未命名影片");
         MediaTitleParser.Info info = MediaTitleParser.parse(rawTitle);
-        String clean = info.cleanTitle.isEmpty() ? rawTitle : info.cleanTitle;
-
+        String title = info.cleanTitle.isEmpty() ? rawTitle : info.cleanTitle;
+        String source = CoreBridge.historySourceLabel(row);
         TvFocusFrame card = new TvFocusFrame(this, theme, TvFocusFrame.Style.CARD, theme.cardRadiusPx);
-        card.setPaletteSeed(clean);
-        card.setSurfaceColors(theme.surface, theme.surfaceBorder);
+        card.setTag("history:" + CoreBridge.historyStableKey(row));
+        card.setPaletteSeed(title);
+        card.setSurfaceColors(theme.isMonolith() ? 0xFF1A1918 : 0xB01A1C24, 0);
         card.setFocusObserver((f, hasFocus) -> {
-            if (hasFocus) backdrop.transitionToSeed(clean);
+            if (hasFocus) backdrop.transitionToSeed(title);
         });
 
-        if (theme.isMonolith()) {
-            // Swiss horizontal poster-thumbnail + metadata table card
-            LinearLayout box = new LinearLayout(this);
-            box.setOrientation(LinearLayout.HORIZONTAL);
-            box.setGravity(Gravity.CENTER_VERTICAL);
-            int pad = LumaTheme.px(this, 16);
-            box.setPadding(pad, pad, pad, pad);
+        card.addView(new HomeArtworkView(this, theme, title, row, false),
+                new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        int pad = LumaTheme.px(this, 20);
+        content.setPadding(pad, LumaTheme.px(this, 14), pad, LumaTheme.px(this, 16));
+        TextView name = new TextView(this);
+        name.setText(title);
+        name.setTypeface(LumaTheme.TYPE_BOLD);
+        name.setTextColor(theme.textPrimary);
+        name.setMaxLines(2);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        LumaTheme.applyTextPx(name, this, 31);
+        content.addView(name);
 
-            CinemaArtworkView pst = new CinemaArtworkView(this, theme);
-            pst.configure(clean, theme, false, false, 2f);
-            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
-                    LumaTheme.px(this, 108), ViewGroup.LayoutParams.MATCH_PARENT);
-            plp.rightMargin = LumaTheme.px(this, 18);
-            box.addView(pst, plp);
+        TextView detail = new TextView(this);
+        detail.setText(info.episodeBadge.isEmpty() ? source : source + "  ·  " + info.episodeBadge);
+        LumaTheme.applyTextPx(detail, this, 21);
+        detail.setTextColor(theme.textSecondary);
+        detail.setPadding(0, LumaTheme.px(this, 5), 0, 0);
+        content.addView(detail);
+        content.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1));
 
-            LinearLayout col = new LinearLayout(this);
-            col.setOrientation(LinearLayout.VERTICAL);
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-
-            TextView top = new TextView(this);
-            top.setText(CoreBridge.historySourceLabel(row) + String.format(Locale.US, "  ·  %02d", index1Based));
-            LumaTheme.applyTextPx(top, this, 19);
-            top.setTextColor(theme.textTertiary);
-            col.addView(top);
-
-            TextView tt = new TextView(this);
-            tt.setText(info.episodeBadge.isEmpty() ? clean : (clean + " · " + info.episodeBadge));
-            LumaTheme.applyTextPx(tt, this, 26);
-            tt.setTypeface(LumaTheme.TYPE_BOLD);
-            tt.setTextColor(theme.textPrimary);
-            tt.setSingleLine(true);
-            tt.setEllipsize(TextUtils.TruncateAt.END);
-            tt.setPadding(0, LumaTheme.px(this, 6), 0, LumaTheme.px(this, 10));
-            col.addView(tt);
-
-            TvProgressBar pb = new TvProgressBar(this, theme);
-            pb.setRatio(CoreBridge.historyProgressRatio(row));
-            col.addView(pb, new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, LumaTheme.px(this, 4)));
-
-            long rem = Math.max(0L, row.optLong("duration") - row.optLong("position"));
-            TextView bot = new TextView(this);
-            bot.setText(CoreBridge.historyIsCompleted(row) ? "已看完" : ("剩余 " + CoreBridge.formatTime(rem)));
-            LumaTheme.applyTextPx(bot, this, 20);
-            LumaTheme.applyTabularNums(bot);
-            bot.setTextColor(theme.textSecondary);
-            bot.setPadding(0, LumaTheme.px(this, 10), 0, 0);
-            col.addView(bot);
-
-            box.addView(col, clp);
-            card.addView(box, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        } else {
-            // Obsidian & Aurora full-artwork cinema card
-            CinemaArtworkView art = new CinemaArtworkView(this, theme);
-            art.configure(clean, theme, false, false, theme.cardRadiusPx);
-            card.addView(art, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-            // Source pill top-left
-            TextView srcBadge = new TextView(this);
-            srcBadge.setText(CoreBridge.historySourceLabel(row));
-            LumaTheme.applyTextPx(srcBadge, this, 19);
-            srcBadge.setTypeface(LumaTheme.TYPE_MEDIUM);
-            srcBadge.setTextColor(0xFFFFFFFF);
-            srcBadge.setPadding(LumaTheme.px(this, 14), LumaTheme.px(this, 5), LumaTheme.px(this, 14), LumaTheme.px(this, 5));
-            GradientDrawable sbg = new GradientDrawable();
-            sbg.setCornerRadius(LumaTheme.pxf(this, 999));
-            sbg.setColor(0x88080A14);
-            sbg.setStroke(1, 0x38FFFFFF);
-            srcBadge.setBackground(sbg);
-            FrameLayout.LayoutParams sLp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START);
-            sLp.setMargins(LumaTheme.px(this, 16), LumaTheme.px(this, 14), 0, 0);
-            card.addView(srcBadge, sLp);
-
-            // Bottom title + progress bar + remaining time
-            LinearLayout bottom = new LinearLayout(this);
-            bottom.setOrientation(LinearLayout.VERTICAL);
-            int bp = LumaTheme.px(this, 18);
-            bottom.setPadding(bp, 0, bp, LumaTheme.px(this, 16));
-
-            TextView tt = new TextView(this);
-            tt.setText(info.episodeBadge.isEmpty() ? clean : (clean + "  " + info.episodeBadge));
-            LumaTheme.applyTextPx(tt, this, 26);
-            tt.setTypeface(LumaTheme.TYPE_BOLD);
-            tt.setTextColor(0xFFFFFFFF);
-            tt.setSingleLine(true);
-            tt.setEllipsize(TextUtils.TruncateAt.END);
-            bottom.addView(tt);
-
-            LinearLayout progRow = new LinearLayout(this);
-            progRow.setOrientation(LinearLayout.HORIZONTAL);
-            progRow.setGravity(Gravity.CENTER_VERTICAL);
-            progRow.setPadding(0, LumaTheme.px(this, 8), 0, 0);
-
-            TvProgressBar pb = new TvProgressBar(this, theme);
-            pb.setRatio(CoreBridge.historyProgressRatio(row));
-            LinearLayout.LayoutParams pblp = new LinearLayout.LayoutParams(0, LumaTheme.px(this, 5), 1f);
-            pblp.rightMargin = LumaTheme.px(this, 14);
-            progRow.addView(pb, pblp);
-
-            long rem = Math.max(0L, row.optLong("duration") - row.optLong("position"));
-            TextView remTv = new TextView(this);
-            remTv.setText(CoreBridge.historyIsCompleted(row) ? "已看完" : ("剩余 " + CoreBridge.formatTime(rem)));
-            LumaTheme.applyTextPx(remTv, this, 19);
-            LumaTheme.applyTabularNums(remTv);
-            remTv.setTextColor(0xD8FFFFFF);
-            progRow.addView(remTv);
-
-            bottom.addView(progRow);
-            card.addView(bottom, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+        long duration = row.optLong("duration");
+        long position = Math.max(0L, row.optLong("position"));
+        String status = CoreBridge.historyIsCompleted(row) ? "已看完" : (duration > 0L
+                ? "剩余 " + CoreBridge.formatTime(Math.max(0L, duration - position))
+                : (position > 0L ? "已播 " + CoreBridge.formatTime(position) : "尚未开始"));
+        LinearLayout footer = new LinearLayout(this);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        if (duration > 0L) {
+            TvProgressBar progress = new TvProgressBar(this, theme);
+            progress.setRatio(CoreBridge.historyProgressRatio(row));
+            LinearLayout.LayoutParams track = new LinearLayout.LayoutParams(0, LumaTheme.px(this, 5), 1);
+            track.rightMargin = LumaTheme.px(this, 14);
+            footer.addView(progress, track);
         }
-
+        TextView remaining = new TextView(this);
+        remaining.setText(status);
+        LumaTheme.applyTextPx(remaining, this, 20);
+        LumaTheme.applyTabularNums(remaining);
+        remaining.setTextColor(theme.textSecondary);
+        footer.addView(remaining);
+        content.addView(footer);
+        card.addView(content, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         card.setOnClickListener(v -> launchHistoryRow(row, false));
         card.setOnLongClickListener(v -> {
             showHistoryContextMenu(row);
@@ -1034,6 +830,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
             TextView[] subOut) {
         TvFocusFrame card = new TvFocusFrame(this, theme, TvFocusFrame.Style.CARD,
                 theme.isAurora() ? 28 : theme.cardRadiusPx);
+        card.setTag("source:" + name);
         card.setPaletteSeed(auroraSeed);
         card.setSurfaceColors(theme.surface, theme.surfaceBorder);
         card.setFocusObserver((f, hasFocus) -> {
@@ -1043,8 +840,11 @@ public final class MainActivity extends Activity implements CastSession.Listener
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        int padH = LumaTheme.px(this, 22);
-        row.setPadding(padH, 0, padH, 0);
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setGravity(Gravity.CENTER_VERTICAL);
+        int padH = LumaTheme.px(this, 20);
+        content.setPadding(padH, 0, padH, 0);
 
         FrameLayout iconBox = new FrameLayout(this);
         GradientDrawable ibg = new GradientDrawable();
@@ -1055,16 +855,12 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
         ImageView iv = new ImageView(this);
         iv.setImageDrawable(LumaIcons.get(iconId, 0xFFFFFFFF));
-        int isz = LumaTheme.px(this, 26);
+        int isz = LumaTheme.px(this, 22);
         iconBox.addView(iv, new FrameLayout.LayoutParams(isz, isz, Gravity.CENTER));
-        int bsz = LumaTheme.px(this, 54);
+        int bsz = LumaTheme.px(this, 36);
         LinearLayout.LayoutParams ibLp = new LinearLayout.LayoutParams(bsz, bsz);
-        ibLp.rightMargin = LumaTheme.px(this, 18);
+        ibLp.rightMargin = LumaTheme.px(this, 12);
         row.addView(iconBox, ibLp);
-
-        LinearLayout textCol = new LinearLayout(this);
-        textCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
 
         TextView t1 = new TextView(this);
         t1.setText(name);
@@ -1072,7 +868,8 @@ public final class MainActivity extends Activity implements CastSession.Listener
         t1.setTypeface(LumaTheme.TYPE_BOLD);
         t1.setTextColor(theme.textPrimary);
         t1.setSingleLine(true);
-        textCol.addView(t1);
+        row.addView(t1);
+        content.addView(row);
 
         TextView t2 = new TextView(this);
         t2.setText(subtitle);
@@ -1080,12 +877,11 @@ public final class MainActivity extends Activity implements CastSession.Listener
         t2.setTextColor(theme.textSecondary);
         t2.setSingleLine(true);
         t2.setEllipsize(TextUtils.TruncateAt.END);
-        t2.setPadding(0, LumaTheme.px(this, 3), 0, 0);
-        textCol.addView(t2);
+        t2.setPadding(0, LumaTheme.px(this, 9), 0, 0);
+        content.addView(t2);
         if (subOut != null && subOut.length > 0) subOut[0] = t2;
 
-        row.addView(textCol, tlp);
-        card.addView(row, new FrameLayout.LayoutParams(
+        card.addView(content, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         card.setOnClickListener(v -> onClick.run());
         return card;
@@ -1098,6 +894,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
     private View buildLibraryTab() {
         backdrop.transitionToSeed("远岸");
         ScrollView scroll = new ScrollView(this);
+        clipViewport(scroll);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setClipChildren(false);
         scroll.setClipToPadding(false);
@@ -1106,11 +903,9 @@ public final class MainActivity extends Activity implements CastSession.Listener
         col.setOrientation(LinearLayout.VERTICAL);
         col.setClipChildren(false);
         col.setClipToPadding(false);
-        col.setPadding(LumaTheme.px(this, 6), LumaTheme.px(this, 12), LumaTheme.px(this, 6), LumaTheme.px(this, 40));
+        col.setPadding(LumaTheme.px(this, 24), LumaTheme.px(this, 12), LumaTheme.px(this, 24), LumaTheme.px(this, 40));
 
-        col.addView(createSectionHeader(
-                theme.isMonolith() ? "01 / CLOUD DRIVES / 云端原画网盘" : "云端原画网盘",
-                "Android Keystore AES-GCM 硬件级加密存储"));
+        col.addView(createSectionHeader("我的网盘", ""));
 
         LinearLayout cloudGrid = new LinearLayout(this);
         cloudGrid.setOrientation(LinearLayout.HORIZONTAL);
@@ -1125,13 +920,13 @@ public final class MainActivity extends Activity implements CastSession.Listener
         TvFocusFrame xlCard = createLargeManageCard(
                 "迅雷云盘",
                 xl != null ? ("已登录：" + (TextUtils.isEmpty(xl.displayName) ? xl.userId : xl.displayName)) : "未连接账号",
-                "支持原画直链与多清晰度版本切换、自动刷新令牌、在线字幕哈希精准匹配。",
+                "",
                 LumaIcons.XUNLEI,
                 xl != null ? "进入迅雷目录" : "扫码 / 密码登录",
                 () -> openCloudOrAuth(CoreBridge.DRIVE_XUNLEI),
                 () -> startActivity(new Intent(this, AuthActivity.class)
                         .putExtra(AuthActivity.EXTRA_DRIVE, CoreBridge.DRIVE_XUNLEI)));
-        LinearLayout.LayoutParams c1Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams c1Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         c1Lp.rightMargin = LumaTheme.px(this, 24);
         cloudGrid.addView(xlCard, c1Lp);
 
@@ -1139,19 +934,17 @@ public final class MainActivity extends Activity implements CastSession.Listener
         TvFocusFrame qkCard = createLargeManageCard(
                 "夸克网盘",
                 qk != null ? ("已登录：" + (TextUtils.isEmpty(qk.displayName) ? "夸克会员" : qk.displayName)) : "未连接账号",
-                "支持 4K 原盘无损直链解析、6 线程 HTTP Range 并行预读与自动 Cookie 续期。",
+                "",
                 LumaIcons.QUARK,
                 qk != null ? "进入夸克目录" : "手机夸克扫码登录",
                 () -> openCloudOrAuth(CoreBridge.DRIVE_QUARK),
                 () -> startActivity(new Intent(this, AuthActivity.class)
                         .putExtra(AuthActivity.EXTRA_DRIVE, CoreBridge.DRIVE_QUARK)));
-        cloudGrid.addView(qkCard, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        cloudGrid.addView(qkCard, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         col.addView(cloudGrid, cgLp);
 
         // Local & Direct Stream Cards
-        col.addView(createSectionHeader(
-                theme.isMonolith() ? "02 / LOCAL & STREAM / 本地存储与网络串流" : "本地存储与网络串流",
-                "支持 MKV / MP4 / TS / M2TS / HLS / DASH"));
+        col.addView(createSectionHeader("本地与网络", ""));
 
         LinearLayout localGrid = new LinearLayout(this);
         localGrid.setOrientation(LinearLayout.HORIZONTAL);
@@ -1163,26 +956,26 @@ public final class MainActivity extends Activity implements CastSession.Listener
         lgLp.bottomMargin = LumaTheme.px(this, 28);
 
         TvFocusFrame locCard = createLargeManageCard(
-                "本地影库 · USB 外置存储",
+                "本地与 USB",
                 countLocalVolumes() + " 个可用存储源",
-                "自动扫描本机视频、外接 USB 移动硬盘与 SAF 授权目录，自动挂载同目录 .ass/.srt/.vtt 字幕。",
+                "可打开已授权的文件夹，并匹配同目录字幕。",
                 LumaIcons.STORAGE,
                 "浏览本地与 USB",
                 () -> openCloudOrLocal(CoreBridge.DRIVE_LOCAL),
                 null);
-        LinearLayout.LayoutParams l1Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams l1Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
         l1Lp.rightMargin = LumaTheme.px(this, 24);
         localGrid.addView(locCard, l1Lp);
 
         TvFocusFrame streamCard = createLargeManageCard(
-                "网络串流直链 (HTTP / HLS / DASH)",
+                "网络串流",
                 "已收藏 " + CinemaPrefs.savedStreams(this).size() + " 条串流地址",
-                "直接播放局域网 HTTP 文件服务器、Alist 直链、M3U8 直播流或 MPD 自适应流。",
+                "支持 HTTP 视频地址、HLS 与 DASH。",
                 LumaIcons.STREAM,
-                "+ 输入并播放串流地址",
+                "输入播放地址",
                 this::promptPlayStreamUrl,
                 null);
-        localGrid.addView(streamCard, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        localGrid.addView(streamCard, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         col.addView(localGrid, lgLp);
 
         // Saved Streams Quick List
@@ -1190,6 +983,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
         if (!streams.isEmpty()) {
             for (CinemaPrefs.SavedEntry entry : streams) {
                 TvFocusFrame sRow = new TvFocusFrame(this, theme, TvFocusFrame.Style.ROW, theme.cardRadiusPx);
+                sRow.setTag("stream:" + entry.uri);
                 sRow.setSurfaceColors(theme.surface, theme.surfaceBorder);
                 LinearLayout inner = new LinearLayout(this);
                 inner.setOrientation(LinearLayout.HORIZONTAL);
@@ -1216,7 +1010,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
                 sRow.setOnClickListener(v -> launchDirectStream(entry.title, entry.uri));
                 sRow.setOnLongClickListener(v -> {
                     TvDialogs.showOptions(this, "STREAM · 串流操作", entry.title,
-                            Arrays.asList("立即播放", "删除此收藏串流"), 0, idx -> {
+                            Arrays.asList("立即播放", "删除此收藏串流"), TvDialogs.NO_SELECTION, idx -> {
                                 if (idx == 0) launchDirectStream(entry.title, entry.uri);
                                 else {
                                     CinemaPrefs.removeStream(this, entry.uri);
@@ -1247,6 +1041,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
             Runnable onClick,
             Runnable onLongOrManage) {
         TvFocusFrame card = new TvFocusFrame(this, theme, TvFocusFrame.Style.CARD, theme.cardRadiusPx);
+        card.setTag("manage:" + title);
         card.setSurfaceColors(theme.surface, theme.surfaceBorder);
 
         LinearLayout box = new LinearLayout(this);
@@ -1274,25 +1069,41 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
         TextView tvSt = new TextView(this);
         tvSt.setText(status);
+        tvSt.setMaxWidth(LumaTheme.px(this, 380));
+        tvSt.setSingleLine(true);
+        tvSt.setEllipsize(TextUtils.TruncateAt.END);
         LumaTheme.applyTextPx(tvSt, this, 21);
         tvSt.setTypeface(LumaTheme.TYPE_MEDIUM);
         tvSt.setTextColor(theme.isAurora() ? 0xFF99F6E4 : theme.textSecondary);
         top.addView(tvSt);
         box.addView(top);
 
-        TextView tvD = new TextView(this);
-        tvD.setText(desc);
-        LumaTheme.applyTextPx(tvD, this, 22);
-        tvD.setTextColor(theme.textSecondary);
-        tvD.setPadding(0, LumaTheme.px(this, 16), 0, LumaTheme.px(this, 22));
-        box.addView(tvD);
+        if (!desc.isEmpty()) {
+            TextView tvD = new TextView(this);
+            tvD.setText(desc);
+            LumaTheme.applyTextPx(tvD, this, 22);
+            tvD.setTextColor(theme.textSecondary);
+            tvD.setPadding(0, LumaTheme.px(this, 12), 0, 0);
+            box.addView(tvD);
+        }
+        box.addView(new View(this), new LinearLayout.LayoutParams(1, LumaTheme.px(this, 24), 1));
 
+        LinearLayout footer = new LinearLayout(this);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
         TextView tvCta = new TextView(this);
-        tvCta.setText(cta + (onLongOrManage != null ? "    (长按 OK 管理账号)" : ""));
+        tvCta.setText(cta + "  ›");
         LumaTheme.applyTextPx(tvCta, this, 23);
         tvCta.setTypeface(LumaTheme.TYPE_BOLD);
         tvCta.setTextColor(theme.accent);
-        box.addView(tvCta);
+        footer.addView(tvCta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (onLongOrManage != null) {
+            TextView hint = new TextView(this);
+            hint.setText("长按管理账号");
+            LumaTheme.applyTextPx(hint, this, 20);
+            hint.setTextColor(theme.textSecondary);
+            footer.addView(hint);
+        }
+        box.addView(footer);
 
         card.addView(box);
         card.setOnClickListener(v -> onClick.run());
@@ -1332,9 +1143,11 @@ public final class MainActivity extends Activity implements CastSession.Listener
             {CoreBridge.DRIVE_STREAM, "网络串流"}
         };
         TvFocusFrame firstChip = null;
-        for (String[] f : filters) {
+        int[] icons = {LumaIcons.HISTORY, LumaIcons.XUNLEI, LumaIcons.QUARK, LumaIcons.STORAGE, LumaIcons.STREAM};
+        for (int i = 0; i < filters.length; i++) {
+            String[] f = filters[i];
             final String fKey = f[0];
-            TvFocusFrame chip = createHeroButton(f[1], LumaIcons.HISTORY, fKey.equals(historyFilterDrive));
+            TvFocusFrame chip = createHeroButton(f[1], icons[i], fKey.equals(historyFilterDrive));
             chip.setSelectedState(fKey.equals(historyFilterDrive));
             chip.setOnClickListener(v -> {
                 historyFilterDrive = fKey;
@@ -1352,10 +1165,9 @@ public final class MainActivity extends Activity implements CastSession.Listener
         TvFocusFrame btnClear = createHeroButton("清空全部历史", LumaIcons.TRASH, false);
         btnClear.setOnClickListener(v -> {
             TvDialogs.showOptions(this, "CLEAR HISTORY · 确认操作", "确定要清空所有加密观看进度记录吗？",
-                    Arrays.asList("取消", "确认清空全部记录"), 0, idx -> {
+                    Arrays.asList("取消", "确认清空全部记录"), TvDialogs.NO_SELECTION, idx -> {
                         if (idx == 1) {
                             CoreBridge.historyClear(this);
-                            LumaTheme.toast(this, "已清空全部观看历史");
                             renderActiveTab(true);
                         }
                     });
@@ -1374,7 +1186,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
         if (filtered.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("暂无观看历史记录 · 播放任意云盘或本地视频后将自动加密记录进度");
+            empty.setText(historyFilterDrive.isEmpty() ? "还没有观看记录" : "这个来源还没有观看记录");
             LumaTheme.applyTextPx(empty, this, 28);
             empty.setTextColor(theme.textSecondary);
             empty.setGravity(Gravity.CENTER);
@@ -1386,6 +1198,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
         }
 
         ScrollView scroll = new ScrollView(this);
+        clipViewport(scroll);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setClipChildren(false);
         scroll.setClipToPadding(false);
@@ -1394,7 +1207,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
         grid.setOrientation(LinearLayout.VERTICAL);
         grid.setClipChildren(false);
         grid.setClipToPadding(false);
-        grid.setPadding(LumaTheme.px(this, 6), LumaTheme.px(this, 6), LumaTheme.px(this, 6), LumaTheme.px(this, 36));
+        grid.setPadding(LumaTheme.px(this, 14), LumaTheme.px(this, 10), LumaTheme.px(this, 14), LumaTheme.px(this, 36));
 
         TvFocusFrame firstCard = null;
         LinearLayout currentRow = null;
@@ -1409,7 +1222,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
                 rlp.bottomMargin = LumaTheme.px(this, 24);
                 grid.addView(currentRow, rlp);
             }
-            TvFocusFrame card = createHistoryCard(filtered.get(i), i + 1);
+            TvFocusFrame card = createHistoryCard(filtered.get(i));
             if (firstCard == null) firstCard = card;
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, LumaTheme.px(this, 200), 1f);
             if (i % 4 != 3) clp.rightMargin = LumaTheme.px(this, 22);
@@ -1438,6 +1251,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
     private View buildSettingsTab() {
         backdrop.transitionToSeed("山海");
         ScrollView scroll = new ScrollView(this);
+        clipViewport(scroll);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setClipChildren(false);
         scroll.setClipToPadding(false);
@@ -1446,11 +1260,11 @@ public final class MainActivity extends Activity implements CastSession.Listener
         col.setOrientation(LinearLayout.VERTICAL);
         col.setClipChildren(false);
         col.setClipToPadding(false);
-        col.setPadding(LumaTheme.px(this, 6), LumaTheme.px(this, 10), LumaTheme.px(this, 6), LumaTheme.px(this, 48));
+        col.setPadding(LumaTheme.px(this, 20), LumaTheme.px(this, 10), LumaTheme.px(this, 20), LumaTheme.px(this, 48));
 
         // 1. Live Tri-Theme Selector Studio
         col.addView(createSectionHeader(
-                theme.isMonolith() ? "01 / VISUAL THEME / 三套高定视觉主题" : "视觉主题风格（实时切换）",
+                "外观主题",
                 "当前：" + theme.kind.cnName + " " + theme.kind.enName));
 
         LinearLayout themeRow = new LinearLayout(this);
@@ -1477,8 +1291,8 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
         // 2. Playback & Acceleration Engine Preferences
         col.addView(createSectionHeader(
-                theme.isMonolith() ? "02 / PLAYBACK ENGINE / 播放、加速与投屏参数" : "播放、加速与投屏设置",
-                "LumaCore 1.0 · Media3 ExoPlayer 1.8.0"));
+                "播放与投屏",
+                ""));
 
         LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
@@ -1488,14 +1302,9 @@ public final class MainActivity extends Activity implements CastSession.Listener
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         listLp.topMargin = LumaTheme.px(this, 16);
 
-        list.addView(createPrefRow(
-                "6 线程并行 HTTP Range 原画加速",
-                "1MB 分片多连接预读 + 慢连接自动熔断 + 32MB 双级环形缓存",
-                CinemaPrefs.parallelEnabled(this) ? "已开启" : "已关闭",
-                () -> {
-                    CinemaPrefs.setParallelEnabled(this, !CinemaPrefs.parallelEnabled(this));
-                    renderActiveTab(false);
-                }));
+        list.addView(TvPreferenceRow.toggle(this, theme, "原画播放加速", "多连接预读网盘视频，减少播放等待",
+                CinemaPrefs.parallelEnabled(this),
+                (control, enabled) -> CinemaPrefs.setParallelEnabled(this, enabled)));
 
         int step = CinemaPrefs.seekStepSec(this);
         list.addView(createPrefRow(
@@ -1509,7 +1318,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
                     for (int i = 0; i < steps.length; i++) if (steps[i] == step) cur = i;
                     TvDialogs.showOptions(this, "SEEK STEP · 快进步长", "选择遥控器单次快进/快退步长", opts, cur, idx -> {
                         CinemaPrefs.setSeekStepSec(this, steps[idx]);
-                        renderActiveTab(false);
+                        refreshActiveTab();
                     });
                 }));
 
@@ -1525,7 +1334,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
                     for (int i = 0; i < spds.length; i++) if (Math.abs(spds[i] - spd) < 0.02f) cur = i;
                     TvDialogs.showOptions(this, "PLAYBACK SPEED · 默认倍速", "选择默认播放速度", opts, cur, idx -> {
                         CinemaPrefs.setDefaultSpeed(this, spds[idx]);
-                        renderActiveTab(false);
+                        refreshActiveTab();
                     });
                 }));
 
@@ -1538,29 +1347,30 @@ public final class MainActivity extends Activity implements CastSession.Listener
                 () -> TvDialogs.showOptions(this, "ASPECT RATIO · 画面比例", "选择默认画面填充方式",
                         Arrays.asList(aspectNames), aspect, idx -> {
                             CinemaPrefs.setAspectMode(this, idx);
-                            renderActiveTab(false);
+                            refreshActiveTab();
                         })));
 
-        list.addView(createPrefRow(
-                "剧集自动连播下一集",
-                "同目录多集视频播完后自动无缝衔接下一集",
-                CinemaPrefs.autoPlayNext(this) ? "已开启" : "已关闭",
-                () -> {
-                    CinemaPrefs.setAutoPlayNext(this, !CinemaPrefs.autoPlayNext(this));
-                    renderActiveTab(false);
-                }));
+        list.addView(TvPreferenceRow.toggle(this, theme, "剧集自动连播下一集", "当前集结束后播放同目录的下一集",
+                CinemaPrefs.autoPlayNext(this),
+                (control, enabled) -> CinemaPrefs.setAutoPlayNext(this, enabled)));
 
         String[] subSizes = {"小", "标准", "大", "特大"};
         int subSz = CinemaPrefs.subtitleScaleIndex(this);
         list.addView(createPrefRow(
                 "默认字幕字号",
-                "同时作用于内嵌字幕与零重载外挂 .srt / .ass / .vtt 字幕",
+                "同时缩放内嵌文本和外挂字幕，双语字幕保留中英文的字号差异",
                 subSizes[subSz],
                 () -> TvDialogs.showOptions(this, "SUBTITLE SIZE · 字幕字号", "选择 10 英尺观看字幕大小",
                         Arrays.asList(subSizes), subSz, idx -> {
                             CinemaPrefs.setSubtitleScaleIndex(this, idx);
-                            renderActiveTab(false);
+                            refreshActiveTab();
                         })));
+
+        for (CinemaPrefs.SubtitleStyle style : CinemaPrefs.SubtitleStyle.values()) {
+            TvFocusFrame row = createPrefRow(style.title, style.description, style.currentLabel(this), null);
+            SubtitleStyleMenu.bind(this, theme, style, contentHost, row, "  ›", null);
+            list.addView(row);
+        }
 
         boolean castOn = CastService.enabled(this);
         String addr = CastSession.get().address();
@@ -1570,10 +1380,10 @@ public final class MainActivity extends Activity implements CastSession.Listener
                 castOn ? "已开启 · 打开工作台" : "已关闭",
                 () -> startActivity(new Intent(this, CastStudioActivity.class))));
 
-        list.addView(createPrefRow(
-                "清理串流环形缓存与下载字幕缓存",
+        list.addView(TvPreferenceRow.value(this, theme,
+                "清理串流与字幕缓存",
                 "不会清除你的网盘登录态与加密观看历史",
-                "立即清理",
+                "立即清理", null,
                 () -> {
                     long bytes = CoreBridge.clearRuntimeCaches(this);
                     LumaTheme.toast(this, bytes > 0
@@ -1596,7 +1406,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        int pad = LumaTheme.px(this, 26);
+        int pad = LumaTheme.px(this, 22);
         box.setPadding(pad, pad, pad, pad);
 
         // Mini Theme Swatch Bar
@@ -1615,7 +1425,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
         }
         swatch.setBackground(sgd);
         box.addView(swatch, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, LumaTheme.px(this, 44)));
+                ViewGroup.LayoutParams.MATCH_PARENT, LumaTheme.px(this, 18)));
 
         TextView tEn = new TextView(this);
         tEn.setText(kind.enName + (selected ? "  ·  当前使用" : ""));
@@ -1627,24 +1437,11 @@ public final class MainActivity extends Activity implements CastSession.Listener
         box.addView(tEn);
 
         TextView tCn = new TextView(this);
-        tCn.setText(kind.cnName + "  ·  " + kind.subtitle);
+        tCn.setText(kind.cnName);
         LumaTheme.applyTextPx(tCn, this, 27);
         tCn.setTypeface(LumaTheme.TYPE_BOLD);
         tCn.setTextColor(theme.textPrimary);
         box.addView(tCn);
-
-        TextView desc = new TextView(this);
-        if (kind == LumaTheme.Kind.OBSIDIAN) {
-            desc.setText("Apple TV / Infuse 纯黑暗室银幕哲学，零人工彩色干扰，视差纯白描边焦点。");
-        } else if (kind == LumaTheme.Kind.MONOLITH) {
-            desc.setText("Braun / 瑞士国际主义网格，暖米白反白焦点块 + 唯一信号橙导轨 + 仪表盘 OSD。");
-        } else {
-            desc.setText("visionOS 悬浮毛玻璃胶囊 + 随焦点海报实时流动的深海极光环境光晕。");
-        }
-        LumaTheme.applyTextPx(desc, this, 21);
-        desc.setTextColor(theme.textSecondary);
-        desc.setPadding(0, LumaTheme.px(this, 10), 0, 0);
-        box.addView(desc);
 
         card.addView(box);
         card.setOnClickListener(v -> applyThemeAndRebuild(kind.id, TAB_SETTINGS, false));
@@ -1652,48 +1449,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
     }
 
     private TvFocusFrame createPrefRow(String title, String subtitle, String valueLabel, Runnable onClick) {
-        TvFocusFrame row = new TvFocusFrame(this, theme, TvFocusFrame.Style.ROW, theme.cardRadiusPx);
-        row.setSurfaceColors(theme.surface, theme.surfaceBorder);
-
-        LinearLayout inner = new LinearLayout(this);
-        inner.setOrientation(LinearLayout.HORIZONTAL);
-        inner.setGravity(Gravity.CENTER_VERTICAL);
-        inner.setPadding(LumaTheme.px(this, 26), LumaTheme.px(this, 20), LumaTheme.px(this, 26), LumaTheme.px(this, 20));
-
-        LinearLayout left = new LinearLayout(this);
-        left.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-
-        TextView t1 = new TextView(this);
-        t1.setText(title);
-        LumaTheme.applyTextPx(t1, this, 26);
-        t1.setTypeface(LumaTheme.TYPE_BOLD);
-        row.bindText(t1, theme.textPrimary);
-        left.addView(t1);
-
-        TextView t2 = new TextView(this);
-        t2.setText(subtitle);
-        LumaTheme.applyTextPx(t2, this, 20);
-        row.bindText(t2, theme.textSecondary);
-        t2.setPadding(0, LumaTheme.px(this, 4), 0, 0);
-        left.addView(t2);
-        inner.addView(left, llp);
-
-        TextView val = new TextView(this);
-        val.setText(valueLabel + "  ›");
-        LumaTheme.applyTextPx(val, this, 24);
-        val.setTypeface(LumaTheme.TYPE_BOLD);
-        row.bindText(val, theme.accent);
-        inner.addView(val);
-
-        row.addView(inner);
-        row.setOnClickListener(v -> onClick.run());
-
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rlp.bottomMargin = LumaTheme.px(this, 10);
-        row.setLayoutParams(rlp);
-        return row;
+        return TvPreferenceRow.value(this, theme, title, subtitle, valueLabel + "  ›", SubtitleStyleMenu.VALUE_LABEL, onClick);
     }
 
     // =========================================================================
@@ -1719,6 +1475,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
     }
 
     private void launchHistoryRow(JSONObject row, boolean fromBeginning) {
+        final int generation = ++historyLaunchGeneration;
         String drive = row.optString("drive", "");
         String fileId = row.optString("fileId", "");
         String space = row.optString("fileSpace", "");
@@ -1727,12 +1484,13 @@ public final class MainActivity extends Activity implements CastSession.Listener
         // For cloud items, proactively re-resolve a fresh CDN link so expired links never fail on resume!
         if ((CoreBridge.DRIVE_XUNLEI.equals(drive) || CoreBridge.DRIVE_QUARK.equals(drive))
                 && !TextUtils.isEmpty(fileId)) {
-            LumaTheme.toast(this, "正在刷新云盘高速直链…");
+            LumaTheme.toast(this, "正在准备播放…");
             LumaApp.runIo(() -> {
                 try {
                     CoreBridge.ResolvedMedia rm = CoreBridge.resolveCloudMedia(
                             getApplicationContext(), drive, fileId, space, null);
                     LumaApp.runMain(() -> {
+                        if (generation != historyLaunchGeneration || !foreground || isFinishing()) return;
                         base.setData(Uri.parse(rm.url));
                         base.putExtra("userAgent", rm.userAgent);
                         base.putExtra("variantLabel", rm.variantLabel);
@@ -1742,7 +1500,9 @@ public final class MainActivity extends Activity implements CastSession.Listener
                     });
                 } catch (Exception e) {
                     // Fallback to stored URI or PlaybackActivity's own recovery
-                    LumaApp.runMain(() -> startActivity(base));
+                    LumaApp.runMain(() -> {
+                        if (generation == historyLaunchGeneration && foreground && !isFinishing()) startActivity(base);
+                    });
                 }
             });
             return;
@@ -1757,34 +1517,20 @@ public final class MainActivity extends Activity implements CastSession.Listener
                 "WATCH HISTORY · 历史记录",
                 title,
                 Arrays.asList("断点继续播放", "从头开始播放", "删除此条记录"),
-                0,
+                TvDialogs.NO_SELECTION,
                 idx -> {
                     if (idx == 0) launchHistoryRow(row, false);
                     else if (idx == 1) launchHistoryRow(row, true);
                     else {
                         CoreBridge.historyRemoveKey(this, CoreBridge.historyStableKey(row));
-                        LumaTheme.toast(this, "已移除该观看记录");
                         renderActiveTab(true);
                     }
                 });
     }
 
     private void promptPlayStreamUrl() {
-        TvDialogs.showDualInput(
-                this,
-                "DIRECT STREAM · 网络串流直链",
-                "播放并收藏网络视频直链",
-                "视频 URL（http / https / .m3u8 / .mpd / .mkv / .mp4）",
-                "",
-                "影片自定义标题（选填）",
-                "",
-                false,
-                "立即播放",
+        TvDialogs.showStreamInput(this,
                 (url, customTitle) -> {
-                    if (TextUtils.isEmpty(url) || (!url.startsWith("http://") && !url.startsWith("https://"))) {
-                        LumaTheme.toast(this, "请输入以 http:// 或 https:// 开头的有效视频地址");
-                        return;
-                    }
                     String name = TextUtils.isEmpty(customTitle)
                             ? Uri.parse(url).getLastPathSegment()
                             : customTitle;
@@ -1822,8 +1568,10 @@ public final class MainActivity extends Activity implements CastSession.Listener
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_MENU) {
-            String nextId = CinemaPrefs.cycleTheme(this);
-            applyThemeAndRebuild(nextId, activeTab, false);
+            if (event.getRepeatCount() == 0) {
+                String nextId = CinemaPrefs.cycleTheme(this);
+                applyThemeAndRebuild(nextId, activeTab, false);
+            }
             return true;
         }
         if (keyCode == KeyEvent.KEYCODE_BACK && activeTab != TAB_HOME) {

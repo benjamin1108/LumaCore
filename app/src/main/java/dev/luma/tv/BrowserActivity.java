@@ -6,6 +6,7 @@ import android.content.ContentUris;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.text.LineBreaker;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -28,27 +29,28 @@ import dev.luma.tv.drive.QuarkDrive;
 import dev.luma.tv.drive.XunleiAuth;
 import dev.luma.tv.drive.XunleiCatalog;
 import dev.luma.tv.ui.AuroraBackdropView;
-import dev.luma.tv.ui.CinemaArtworkView;
 import dev.luma.tv.ui.LumaIcons;
 import dev.luma.tv.ui.LumaTheme;
 import dev.luma.tv.ui.TvDialogs;
 import dev.luma.tv.ui.TvFocusFrame;
+import dev.luma.tv.ui.TvNotice;
 import dev.luma.tv.ui.TvProgressBar;
 import java.io.File;
+import java.io.IOException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
 import java.util.Deque;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONObject;
 
 /**
  * Dual-Pane Series Detail & Cloud / Local / USB / SAF Directory Browser (Screen 2 across all 3 themes):
- * - Left pane: live cinema poster, MediaTitleParser clean metadata & spec badges, folder series stats,
+ * - Left pane: clean title, release details, original name, folder series stats,
  *   sidecar subtitle auto-match card, and quick playback / version selector buttons.
  * - Right pane: infinite-paginated RecyclerView with watch-history progress badges & natural episode sorting.
  */
@@ -93,6 +95,7 @@ public final class BrowserActivity extends Activity {
 
         // Enriched fields
         final MediaTitleParser.Info parsed;
+        final BrowserEntryLabel label;
         JSONObject historyRow;
 
         DirItem(String id, String name, String space, String directUri, boolean directory, long size, boolean specialAction) {
@@ -104,6 +107,8 @@ public final class BrowserActivity extends Activity {
             this.size = size;
             this.specialAction = specialAction;
             this.parsed = MediaTitleParser.parse(this.name);
+            this.label = BrowserEntryLabel.from(parsed,
+                    !directory && !specialAction && FolderMediaHelper.isVideoFilename(this.name), directory && !specialAction);
         }
     }
 
@@ -112,13 +117,27 @@ public final class BrowserActivity extends Activity {
     private final Deque<Crumb> backStack = new ArrayDeque<>();
     private String currentFolderId = "";
     private String currentFolderName = "";
+    private String restoreChildId;
 
     // Pagination state
-    private final AtomicInteger loadGen = new AtomicInteger(0);
+    private int loadGen;
+    private int mediaRequest;
     private boolean loadingMore = false;
     private boolean hasMorePages = false;
     private String xunleiNextCursor = "";
     private int quarkPage = 1;
+
+    private static final class FolderPage {
+        final List<DirItem> entries;
+        final String nextCursor;
+        final boolean hasMore;
+
+        FolderPage(List<DirItem> entries, String nextCursor, boolean hasMore) {
+            this.entries = entries;
+            this.nextCursor = nextCursor;
+            this.hasMore = hasMore;
+        }
+    }
 
     private final List<DirItem> allLoadedItems = new ArrayList<>();
     private final List<DirItem> visibleItems = new ArrayList<>();
@@ -133,11 +152,11 @@ public final class BrowserActivity extends Activity {
     private TextView tvSortLabel;
     private TextView tvEmptyStatus;
 
-    private CinemaArtworkView posterView;
     private TextView tvKicker;
     private TextView tvDetailTitle;
     private TextView tvDetailSub;
-    private LinearLayout badgeContainer;
+    private TextView tvOriginalLabel;
+    private TextView tvOriginalName;
     private TextView tvFolderStats;
     private LinearLayout subtitleMatchBox;
     private TextView tvSubtitleMatchFile;
@@ -190,6 +209,12 @@ public final class BrowserActivity extends Activity {
             adapter.notifyDataSetChanged();
             if (activePreviewItem != null) updateDetailPane(activePreviewItem);
         }
+    }
+
+    @Override
+    protected void onPause() {
+        mediaRequest++;
+        super.onPause();
     }
 
     private void buildUi() {
@@ -287,7 +312,7 @@ public final class BrowserActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
         bodyLp.topMargin = LumaTheme.px(this, 28);
 
-        // ---- Left Column: Poster + Parsed Series/Movie Metadata + Subtitle Match + Quick Actions ----
+        // ---- Left Column: Selected entry details and quick actions ----
         LinearLayout leftPane = new LinearLayout(this);
         leftPane.setOrientation(LinearLayout.VERTICAL);
         leftPane.setClipChildren(false);
@@ -296,63 +321,51 @@ public final class BrowserActivity extends Activity {
                 LumaTheme.px(this, 680), ViewGroup.LayoutParams.MATCH_PARENT);
         leftLp.rightMargin = LumaTheme.px(this, 48);
 
-        LinearLayout heroRow = new LinearLayout(this);
-        heroRow.setOrientation(LinearLayout.HORIZONTAL);
-        heroRow.setClipChildren(false);
-
-        posterView = new CinemaArtworkView(this, theme);
-        posterView.configure(currentFolderName, theme, false, false, theme.cardRadiusPx);
-        int pw = LumaTheme.px(this, 250);
-        int ph = LumaTheme.px(this, 375);
-        LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(pw, ph);
-        pLp.rightMargin = LumaTheme.px(this, 28);
-        heroRow.addView(posterView, pLp);
-
-        LinearLayout metaCol = new LinearLayout(this);
-        metaCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-
         tvKicker = new TextView(this);
         LumaTheme.applyTextPx(tvKicker, this, 20);
         tvKicker.setTypeface(LumaTheme.TYPE_MEDIUM);
         tvKicker.setLetterSpacing(0.14f);
         tvKicker.setTextColor(theme.isMonolith() ? theme.accent : theme.textTertiary);
-        metaCol.addView(tvKicker);
+        leftPane.addView(tvKicker);
 
         tvDetailTitle = new TextView(this);
-        LumaTheme.applyTextPx(tvDetailTitle, this, 52);
+        LumaTheme.applyTextPx(tvDetailTitle, this, 46);
         tvDetailTitle.setTypeface(LumaTheme.TYPE_BOLD);
         tvDetailTitle.setTextColor(theme.textPrimary);
         tvDetailTitle.setMaxLines(2);
         tvDetailTitle.setEllipsize(TextUtils.TruncateAt.END);
         tvDetailTitle.setPadding(0, LumaTheme.px(this, 8), 0, LumaTheme.px(this, 8));
-        metaCol.addView(tvDetailTitle);
+        leftPane.addView(tvDetailTitle);
 
         tvDetailSub = new TextView(this);
         LumaTheme.applyTextPx(tvDetailSub, this, 23);
         tvDetailSub.setTypeface(LumaTheme.TYPE_REGULAR);
         tvDetailSub.setTextColor(theme.textSecondary);
-        tvDetailSub.setMaxLines(2);
-        tvDetailSub.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-        metaCol.addView(tvDetailSub);
-
-        badgeContainer = new LinearLayout(this);
-        badgeContainer.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams bcLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        bcLp.topMargin = LumaTheme.px(this, 16);
-        metaCol.addView(badgeContainer, bcLp);
+        leftPane.addView(tvDetailSub);
 
         tvFolderStats = new TextView(this);
-        LumaTheme.applyTextPx(tvFolderStats, this, 32);
+        LumaTheme.applyTextPx(tvFolderStats, this, 24);
         tvFolderStats.setTypeface(theme.isMonolith() ? LumaTheme.TYPE_LIGHT : LumaTheme.TYPE_MEDIUM);
         LumaTheme.applyTabularNums(tvFolderStats);
         tvFolderStats.setTextColor(theme.textPrimary);
         tvFolderStats.setPadding(0, LumaTheme.px(this, 22), 0, 0);
-        metaCol.addView(tvFolderStats);
+        leftPane.addView(tvFolderStats);
 
-        heroRow.addView(metaCol, mLp);
-        leftPane.addView(heroRow);
+        tvOriginalLabel = new TextView(this);
+        LumaTheme.applyTextPx(tvOriginalLabel, this, 21);
+        tvOriginalLabel.setTypeface(LumaTheme.TYPE_MEDIUM);
+        tvOriginalLabel.setTextColor(theme.isMonolith() ? theme.accent : theme.textSecondary);
+        tvOriginalLabel.setPadding(0, LumaTheme.px(this, 32), 0, LumaTheme.px(this, 6));
+        leftPane.addView(tvOriginalLabel);
+
+        tvOriginalName = new TextView(this);
+        LumaTheme.applyTextPx(tvOriginalName, this, 24);
+        tvOriginalName.setTextColor(theme.textPrimary);
+        tvOriginalName.setMaxLines(5);
+        tvOriginalName.setEllipsize(TextUtils.TruncateAt.END);
+        tvOriginalName.setBreakStrategy(LineBreaker.BREAK_STRATEGY_SIMPLE);
+        tvOriginalName.setHyphenationFrequency(android.text.Layout.HYPHENATION_FREQUENCY_NONE);
+        leftPane.addView(tvOriginalName);
 
         // Sidecar Subtitle Auto-Match Card
         subtitleMatchBox = new LinearLayout(this);
@@ -426,13 +439,11 @@ public final class BrowserActivity extends Activity {
 
         // ---- Right Column: Paginated Episode / Directory List ----
         FrameLayout rightPane = new FrameLayout(this);
-        rightPane.setClipChildren(false);
-        rightPane.setClipToPadding(false);
         LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
 
         recyclerView = new RecyclerView(this);
-        recyclerView.setClipChildren(false);
+        // The pane clips scrolling rows below the toolbar. Focus rings can use the list's inner gutters.
         recyclerView.setClipToPadding(false);
         recyclerView.setPadding(LumaTheme.px(this, 10), LumaTheme.px(this, 6), LumaTheme.px(this, 10), LumaTheme.px(this, 20));
         layoutManager = new LinearLayoutManager(this, LinearLayoutManager.VERTICAL, false);
@@ -538,8 +549,8 @@ public final class BrowserActivity extends Activity {
 
     private void updateBreadcrumbText() {
         StringBuilder sb = new StringBuilder();
-        for (Crumb c : backStack) {
-            sb.append(c.name).append("  ›  ");
+        for (Iterator<Crumb> it = backStack.descendingIterator(); it.hasNext();) {
+            sb.append(it.next().name).append("  ›  ");
         }
         sb.append(currentFolderName);
         tvBreadcrumb.setText(sb.toString());
@@ -548,9 +559,9 @@ public final class BrowserActivity extends Activity {
     // ---- Directory Loading & Pagination ----
 
     private void loadFolder(boolean autoFocusResume) {
-        final int gen = loadGen.incrementAndGet();
-        final String folderId = currentFolderId;
-        loadingMore = false;
+        TvNotice.dismiss(this);
+        loadGen++;
+        mediaRequest++;
         hasMorePages = false;
         xunleiNextCursor = "";
         quarkPage = 1;
@@ -558,90 +569,82 @@ public final class BrowserActivity extends Activity {
         visibleItems.clear();
         adapter.notifyDataSetChanged();
 
+        updateDetailForEmptyFolder();
         updateBreadcrumbText();
         tvEmptyStatus.setVisibility(View.VISIBLE);
         tvEmptyStatus.setText("正在读取片库目录…");
 
-        LumaApp.runIo(() -> {
-            try {
-                List<DirItem> firstBatch = fetchPageBlocking(folderId, true);
-                if (gen != loadGen.get()) return;
-                LumaApp.runMain(() -> {
-                    if (gen != loadGen.get()) return;
-                    allLoadedItems.addAll(firstBatch);
-                    refreshHistoryMatches();
-                    rebuildVisibleItems(autoFocusResume);
-                });
-            } catch (QuarkDrive.AuthExpiredException e) {
-                if (gen != loadGen.get()) return;
-                LumaApp.runMain(() -> handleAuthExpired(MODE_QUARK, e.getMessage()));
-            } catch (XunleiUnauthedException e) {
-                if (gen != loadGen.get()) return;
-                LumaApp.runMain(() -> handleAuthExpired(MODE_XUNLEI, e.getMessage()));
-            } catch (XunleiCatalog.HttpFailure e) {
-                if (gen != loadGen.get()) return;
-                LumaApp.runMain(() -> {
-                    if (e.status == 401) handleAuthExpired(MODE_XUNLEI, e.getMessage());
-                    else showLoadError(e.getMessage());
-                });
-            } catch (Exception e) {
-                if (gen != loadGen.get()) return;
-                LumaApp.runMain(() -> showLoadError(e.getMessage()));
-            }
-        });
+        loadPage(autoFocusResume);
     }
 
     private void loadNextPageIfNeeded() {
         if (loadingMore || !hasMorePages) return;
+        loadPage(false);
+    }
+
+    private void loadPage(boolean autoFocusResume) {
         loadingMore = true;
-        final int gen = loadGen.get();
+        final int gen = loadGen;
         final String folderId = currentFolderId;
+        final String cursor = xunleiNextCursor;
+        final int pageNumber = quarkPage;
         LumaApp.runIo(() -> {
             try {
-                List<DirItem> more = fetchPageBlocking(folderId, false);
-                if (gen != loadGen.get()) return;
+                FolderPage page = fetchPageBlocking(folderId, cursor, pageNumber);
+                matchHistory(page.entries, CoreBridge.historyAll(this));
                 LumaApp.runMain(() -> {
-                    if (gen != loadGen.get()) return;
+                    if (gen != loadGen || isFinishing() || isDestroyed()) return;
                     loadingMore = false;
-                    if (!more.isEmpty()) {
-                        allLoadedItems.addAll(more);
-                        refreshHistoryMatches();
-                        rebuildVisibleItems(false);
-                    }
+                    xunleiNextCursor = page.nextCursor;
+                    quarkPage = pageNumber + 1;
+                    hasMorePages = page.hasMore;
+                    boolean focusList = pageNumber == 1 || visibleItems.isEmpty() || recyclerView.hasFocus();
+                    allLoadedItems.addAll(page.entries);
+                    rebuildVisibleItems(autoFocusResume, focusList);
                 });
             } catch (Exception e) {
-                LumaApp.runMain(() -> loadingMore = false);
+                LumaApp.runMain(() -> {
+                    if (gen != loadGen || isFinishing() || isDestroyed()) return;
+                    loadingMore = false;
+                    if (e instanceof QuarkDrive.AuthExpiredException || e instanceof XunleiUnauthedException
+                            || (e instanceof XunleiCatalog.HttpFailure && ((XunleiCatalog.HttpFailure) e).status == 401)) {
+                        handleAuthExpired(mode, e.getMessage());
+                    } else if (visibleItems.isEmpty()) {
+                        showLoadError(e.getMessage());
+                    } else {
+                        LumaTheme.toast(this, "下一页读取失败，请重试或刷新目录");
+                    }
+                });
             }
         });
     }
 
-    private List<DirItem> fetchPageBlocking(String folderId, boolean firstPage) throws Exception {
+    private FolderPage fetchPageBlocking(String folderId, String cursor, int pageNumber) throws Exception {
         List<DirItem> out = new ArrayList<>();
         if (MODE_XUNLEI.equals(mode)) {
             XunleiCatalog catalog = XunleiAuth.restoreCatalog(getApplicationContext());
             if (catalog == null) throw new XunleiUnauthedException("迅雷云盘未登录");
-            XunleiCatalog.Page p = catalog.list(folderId, firstPage ? "" : xunleiNextCursor);
+            XunleiCatalog.Page p = catalog.list(folderId, cursor);
             for (XunleiCatalog.Entry e : p.entries) {
                 out.add(new DirItem(e.id, e.name, e.space, "", e.directory, e.size, false));
             }
-            xunleiNextCursor = p.nextCursor == null ? "" : p.nextCursor;
-            hasMorePages = !xunleiNextCursor.isEmpty();
-            return out;
+            return new FolderPage(out, p.nextCursor, !TextUtils.isEmpty(p.nextCursor));
         }
 
         if (MODE_QUARK.equals(mode)) {
-            int pageNum = firstPage ? 1 : (quarkPage + 1);
-            QuarkDrive.Page p = QuarkDrive.list(getApplicationContext(), folderId, pageNum);
-            quarkPage = pageNum;
+            QuarkDrive.Page p = QuarkDrive.list(getApplicationContext(), folderId, pageNumber);
             for (QuarkDrive.Entry e : p.entries) {
                 out.add(new DirItem(e.id, e.name, "", "", e.directory, e.size, false));
             }
-            hasMorePages = p.hasMore;
-            return out;
+            return new FolderPage(out, "", p.hasMore);
         }
 
         // MODE_LOCAL
-        hasMorePages = false;
+        return new FolderPage(listLocalDirectory(folderId), "", false);
+    }
+
+    private List<DirItem> listLocalDirectory(String folderId) throws IOException {
+        List<DirItem> out = new ArrayList<>();
         if (LOCAL_ROOT_HUB.equals(folderId)) {
             out.add(new DirItem(LOCAL_MEDIASTORE_ALL, "本机全部视频合集（自动扫描）", "", "", true, 0L, false));
             File ext = Environment.getExternalStorageDirectory();
@@ -701,18 +704,17 @@ public final class BrowserActivity extends Activity {
 
         File dir = new File(folderId);
         File[] files = dir.listFiles();
-        if (files != null) {
-            for (File f : files) {
-                if (f.getName().startsWith(".")) continue;
-                boolean isDir = f.isDirectory();
-                String uri = isDir ? "" : Uri.fromFile(f).toString();
-                out.add(new DirItem(f.getAbsolutePath(), f.getName(), "", uri, isDir, isDir ? 0L : f.length(), false));
-            }
+        if (files == null) throw new IOException("无法读取目录，请确认存储设备已连接，并检查目录访问授权。");
+        for (File f : files) {
+            if (f.getName().startsWith(".")) continue;
+            boolean isDir = f.isDirectory();
+            String uri = isDir ? "" : Uri.fromFile(f).toString();
+            out.add(new DirItem(f.getAbsolutePath(), f.getName(), "", uri, isDir, isDir ? 0L : f.length(), false));
         }
         return out;
     }
 
-    private List<DirItem> listSafDirectory(String rawUri) {
+    private List<DirItem> listSafDirectory(String rawUri) throws IOException {
         List<DirItem> out = new ArrayList<>();
         Uri parsed = Uri.parse(rawUri);
         String docId = DocumentsContract.isDocumentUri(this, parsed)
@@ -726,42 +728,47 @@ public final class BrowserActivity extends Activity {
             DocumentsContract.Document.COLUMN_SIZE
         };
         try (Cursor c = getContentResolver().query(childrenUri, proj, null, null, null)) {
-            if (c != null) {
-                while (c.moveToNext()) {
-                    String childId = c.getString(0);
-                    String name = c.getString(1);
-                    String mime = c.getString(2);
-                    long size = c.isNull(3) ? 0L : c.getLong(3);
-                    if (TextUtils.isEmpty(name) || name.startsWith(".")) continue;
-                    boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
-                    Uri docUri = DocumentsContract.buildDocumentUriUsingTree(parsed, childId);
-                    out.add(new DirItem(
-                            isDir ? (SAF_PREFIX + docUri.toString()) : childId,
-                            name,
-                            "",
-                            isDir ? "" : docUri.toString(),
-                            isDir,
-                            size,
-                            false));
-                }
+            if (c == null) throw new IOException("无法读取授权目录，请确认设备已连接。");
+            while (c.moveToNext()) {
+                String childId = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                long size = c.isNull(3) ? 0L : c.getLong(3);
+                if (TextUtils.isEmpty(name) || name.startsWith(".")) continue;
+                boolean isDir = DocumentsContract.Document.MIME_TYPE_DIR.equals(mime);
+                Uri docUri = DocumentsContract.buildDocumentUriUsingTree(parsed, childId);
+                out.add(new DirItem(
+                        isDir ? (SAF_PREFIX + docUri.toString()) : childId,
+                        name,
+                        "",
+                        isDir ? "" : docUri.toString(),
+                        isDir,
+                        size,
+                        false));
             }
-        } catch (Exception ignored) {
         }
         return out;
     }
 
     private void refreshHistoryMatches() {
-        String driveKey = mode;
-        for (DirItem item : allLoadedItems) {
+        matchHistory(allLoadedItems, CoreBridge.historyAll(this));
+    }
+
+    private void matchHistory(List<DirItem> items, List<JSONObject> history) {
+        for (DirItem item : items) {
             if (item.directory || item.specialAction) {
                 item.historyRow = null;
             } else {
-                item.historyRow = CoreBridge.historyFindMatch(this, driveKey, item.id, item.directUri, item.name);
+                item.historyRow = WatchHistory.findMatch(history, mode, item.id, item.directUri, item.name);
             }
         }
     }
 
     private void rebuildVisibleItems(boolean focusPreferredItem) {
+        rebuildVisibleItems(focusPreferredItem, true);
+    }
+
+    private void rebuildVisibleItems(boolean focusPreferredItem, boolean focusList) {
         boolean videoOnly = CinemaPrefs.browserVideoOnly(this);
         int sortMode = CinemaPrefs.browserSortMode(this);
 
@@ -787,7 +794,7 @@ public final class BrowserActivity extends Activity {
             if (va != vb) return va ? -1 : 1;
             if (sortMode == 2) return Long.compare(b.size, a.size);
             if (sortMode == 1) return a.name.compareToIgnoreCase(b.name);
-            return FolderMediaHelper.compareEpisodeOrder(a.name, b.name);
+            return FolderMediaHelper.compareEpisodeOrder(a.parsed, b.parsed);
         });
 
         visibleItems.clear();
@@ -798,8 +805,13 @@ public final class BrowserActivity extends Activity {
 
         if (visibleItems.isEmpty()) {
             tvEmptyStatus.setVisibility(View.VISIBLE);
-            tvEmptyStatus.setText(videoOnly ? "当前目录没有视频文件（可在顶部切换为「全部文件」）" : "此目录为空");
             updateDetailForEmptyFolder();
+            if (hasMorePages) {
+                tvEmptyStatus.setText("正在读取下一页…");
+                loadNextPageIfNeeded();
+            } else {
+                tvEmptyStatus.setText(videoOnly ? "当前目录没有视频文件（可在顶部切换为「全部文件」）" : "此目录为空");
+            }
             return;
         }
         tvEmptyStatus.setVisibility(View.GONE);
@@ -823,10 +835,35 @@ public final class BrowserActivity extends Activity {
             else targetIdx = 0;
         }
 
+        if (!focusPreferredItem && activePreviewItem != null) {
+            int previousIndex = visibleItems.indexOf(activePreviewItem);
+            if (previousIndex >= 0) targetIdx = previousIndex;
+        }
+        if (restoreChildId != null) {
+            for (int i = 0; i < visibleItems.size(); i++) {
+                if (restoreChildId.equals(visibleItems.get(i).id)) {
+                    targetIdx = i;
+                    restoreChildId = null;
+                    focusList = true;
+                    break;
+                }
+            }
+            if (restoreChildId != null && hasMorePages) {
+                tvEmptyStatus.setVisibility(View.VISIBLE);
+                tvEmptyStatus.setText("正在定位上次浏览的目录…");
+                loadNextPageIfNeeded();
+                return;
+            }
+            restoreChildId = null;
+        }
         final int focusPos = targetIdx;
+        lastFocusedAdapterPos = focusPos;
+        final DirItem focusItem = visibleItems.get(focusPos);
         updateDetailPane(visibleItems.get(focusPos));
+        if (!focusList) return;
         recyclerView.scrollToPosition(focusPos);
         recyclerView.post(() -> {
+            if (activePreviewItem != focusItem) return;
             RecyclerView.ViewHolder vh = recyclerView.findViewHolderForAdapterPosition(focusPos);
             if (vh != null && vh.itemView != null) vh.itemView.requestFocus();
         });
@@ -837,6 +874,7 @@ public final class BrowserActivity extends Activity {
         Intent i = new Intent(this, AuthActivity.class);
         i.putExtra(AuthActivity.EXTRA_DRIVE, driveId);
         i.putExtra(AuthActivity.EXTRA_OPEN_ON_SUCCESS, false);
+        i.putExtra(AuthActivity.EXTRA_REAUTHORIZE, true);
         startActivityForResult(i, REQ_REAUTH);
     }
 
@@ -852,7 +890,9 @@ public final class BrowserActivity extends Activity {
         tvKicker.setText("DIRECTORY · 空目录");
         tvDetailTitle.setText(currentFolderName);
         tvDetailSub.setText("当前目录下没有可播放的媒体条目");
-        badgeContainer.removeAllViews();
+        tvOriginalLabel.setVisibility(View.GONE);
+        tvOriginalName.setVisibility(View.GONE);
+        tvDetailSub.setVisibility(View.VISIBLE);
         tvFolderStats.setText("0 部影片");
         subtitleMatchBox.setVisibility(View.GONE);
         btnPlayPrimary.setVisibility(View.GONE);
@@ -864,35 +904,27 @@ public final class BrowserActivity extends Activity {
         activePreviewItem = item;
         if (item == null) return;
 
-        // Count videos & aggregate size in current folder
-        int videoCount = 0;
-        int watchedCount = 0;
-        long totalBytes = 0L;
-        List<FolderMediaHelper.SiblingItem> rawSiblings = buildSiblingList();
-        for (DirItem d : allLoadedItems) {
-            if (!d.directory && FolderMediaHelper.isVideoFilename(d.name)) {
-                videoCount++;
-                totalBytes += d.size;
-                if (d.historyRow != null && CoreBridge.historyIsCompleted(d.historyRow)) {
-                    watchedCount++;
-                }
-            }
+        backdrop.transitionToSeed(item.label.title);
+        tvDetailTitle.setText(item.label.title);
+        tvDetailSub.setText(item.label.version);
+        tvDetailSub.setVisibility(item.label.version.isEmpty() ? View.GONE : View.VISIBLE);
+        boolean needsOriginal = !item.specialAction && (!item.label.title.equals(item.name)
+                || item.name.length() > 20);
+        tvOriginalLabel.setVisibility(needsOriginal ? View.VISIBLE : View.GONE);
+        tvOriginalName.setVisibility(needsOriginal ? View.VISIBLE : View.GONE);
+        if (needsOriginal) {
+            tvOriginalLabel.setText(item.directory ? "原目录名   ·   列表中按 → 查看全文" : "原文件名   ·   列表中按 → 查看全文");
+            tvOriginalName.setText(item.name);
         }
-
-        String artSeed = item.parsed.cleanTitle.isEmpty() ? item.name : item.parsed.cleanTitle;
-        posterView.configure(artSeed, theme, false, false, theme.cardRadiusPx);
-        backdrop.transitionToSeed(artSeed);
-
-        badgeContainer.removeAllViews();
         if (item.directory || item.specialAction) {
-            tvKicker.setText(theme.isMonolith() ? "FOLDER / 片库目录" : "FOLDER · 媒体文件夹");
-            tvDetailTitle.setText(item.name);
-            tvDetailSub.setText(item.specialAction ? "按遥控器 OK 打开系统目录授权器" : "按遥控器 OK 进入此文件夹");
-            tvFolderStats.setText(videoCount > 0
-                    ? (videoCount + " 集同级影片  ·  " + CoreBridge.formatSize(totalBytes))
-                    : (allLoadedItems.size() + " 个项目"));
+            tvKicker.setText(item.specialAction ? "存储授权" : "目录");
+            int count = 0;
+            for (DirItem entry : allLoadedItems) {
+                if (!entry.specialAction) count++;
+            }
+            tvFolderStats.setText("本层已载入 " + count + " 项");
             subtitleMatchBox.setVisibility(View.GONE);
-            tvPrimaryBtnLabel.setText("打开目录");
+            tvPrimaryBtnLabel.setText(item.specialAction ? "添加授权目录" : "打开目录");
             btnPlayPrimary.setVisibility(View.VISIBLE);
             btnPlayRestart.setVisibility(View.GONE);
             btnPickVariant.setVisibility(View.GONE);
@@ -901,33 +933,27 @@ public final class BrowserActivity extends Activity {
 
         boolean isVid = FolderMediaHelper.isVideoFilename(item.name);
         MediaTitleParser.Info info = item.parsed;
-        String typeTag = videoCount > 1 ? "TV SERIES · 剧集" : (isVid ? "FEATURE · 影片" : "FILE · 文件");
-        if (!info.year.isEmpty()) typeTag += " · " + info.year;
+        boolean isEpisode = isVid && !info.episodeBadge.isEmpty();
+        String typeTag = isVid ? "影片" : "文件";
+        if (isEpisode) typeTag = "剧集";
         tvKicker.setText(typeTag);
 
-        tvDetailTitle.setText(info.cleanTitle.isEmpty() ? item.name : info.cleanTitle);
-        String subLine = info.episodeBadge.isEmpty() ? item.name : (info.episodeBadge + "  ·  " + item.name);
-        tvDetailSub.setText(subLine);
-
-        for (int i = 0; i < info.specs.size(); i++) {
-            TextView b = theme.createSpecBadge(this, info.specs.get(i), i == 0);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            blp.rightMargin = LumaTheme.px(this, 8);
-            badgeContainer.addView(b, blp);
+        String stats = item.size > 0 ? "文件大小 " + CoreBridge.formatSize(item.size) : "";
+        if (isEpisode) {
+            int episodes = 0, watched = 0;
+            for (DirItem entry : allLoadedItems) {
+                if (entry.directory || entry.parsed.episodeBadge.isEmpty()
+                        || !info.cleanTitle.equalsIgnoreCase(entry.parsed.cleanTitle)
+                        || !FolderMediaHelper.isVideoFilename(entry.name)) continue;
+                episodes++;
+                if (entry.historyRow != null && CoreBridge.historyIsCompleted(entry.historyRow)) watched++;
+            }
+            if (episodes > 1) stats += (stats.isEmpty() ? "" : "\n") + "同剧已看 " + watched + "/" + episodes + " 集";
         }
-
-        if (videoCount > 1) {
-            String stats = videoCount + " 集";
-            if (totalBytes > 0) stats += "  " + CoreBridge.formatSize(totalBytes);
-            if (watchedCount > 0) stats += "  ·  已看 " + watchedCount + "/" + videoCount;
-            tvFolderStats.setText(stats);
-        } else {
-            tvFolderStats.setText(CoreBridge.formatSize(item.size));
-        }
+        tvFolderStats.setText(stats);
 
         List<FolderMediaHelper.SiblingItem> subs = isVid
-                ? FolderMediaHelper.findMatchingSubtitles(item.name, rawSiblings)
+                ? FolderMediaHelper.findMatchingSubtitles(item.name, buildSiblingList())
                 : Collections.emptyList();
         if (!subs.isEmpty()) {
             subtitleMatchBox.setVisibility(View.VISIBLE);
@@ -943,8 +969,10 @@ public final class BrowserActivity extends Activity {
                     && !CoreBridge.historyIsCompleted(item.historyRow);
             if (hasResume) {
                 long rem = Math.max(0L, item.historyRow.optLong("duration") - item.historyRow.optLong("position"));
-                String ep = info.episodeBadge.isEmpty() ? "" : (" " + info.episodeBadge);
-                tvPrimaryBtnLabel.setText("继续" + ep + (rem > 0 ? " · " + CoreBridge.formatTime(rem) : ""));
+                tvPrimaryBtnLabel.setText("继续播放");
+                if (rem > 0) {
+                    tvFolderStats.setText((stats.isEmpty() ? "" : stats + "\n") + "剩余 " + CoreBridge.formatTime(rem));
+                }
                 btnPlayRestart.setVisibility(View.VISIBLE);
             } else {
                 tvPrimaryBtnLabel.setText(info.episodeBadge.isEmpty() ? "立即播放" : ("播放 " + info.episodeBadge));
@@ -976,6 +1004,7 @@ public final class BrowserActivity extends Activity {
             return;
         }
         if (item.directory) {
+            restoreChildId = null;
             backStack.push(new Crumb(currentFolderId, currentFolderName, lastFocusedAdapterPos));
             currentFolderId = item.id;
             currentFolderName = item.name;
@@ -985,9 +1014,9 @@ public final class BrowserActivity extends Activity {
         }
         if (!FolderMediaHelper.isVideoFilename(item.name)) {
             if (FolderMediaHelper.isSubtitleFilename(item.name)) {
-                LumaTheme.toast(this, "外挂字幕会在播放同目录视频时自动挂载：" + item.name);
+                LumaTheme.toast(this, "播放同目录影片时会自动匹配字幕");
             } else {
-                LumaTheme.toast(this, "暂不支持直接打开此文件类型：" + item.name);
+                LumaTheme.toast(this, "暂不支持打开此文件类型");
             }
             return;
         }
@@ -1014,13 +1043,15 @@ public final class BrowserActivity extends Activity {
         }
 
         // Cloud stream (Xunlei or Quark): resolve direct signed URL off main thread
-        LumaTheme.toast(this, "正在解析原画直链与同目录剧集队列…");
+        LumaTheme.toast(this, "正在准备播放…");
         final long startPos = resumeMs;
+        final int request = ++mediaRequest;
         LumaApp.runIo(() -> {
             try {
                 CoreBridge.ResolvedMedia rm = CoreBridge.resolveCloudMedia(
                         getApplicationContext(), mode, item.id, item.space, preferredVariantLabel);
                 LumaApp.runMain(() -> {
+                    if (request != mediaRequest || isFinishing() || isDestroyed()) return;
                     Intent play = new Intent(this, PlaybackActivity.class);
                     play.setData(Uri.parse(rm.url));
                     play.putExtra("title", item.name);
@@ -1035,51 +1066,38 @@ public final class BrowserActivity extends Activity {
 
                     FolderMediaHelper.attachFolderPlaylist(play, item.id, item.name, siblings);
 
-                    // Attach cloud sidecar subtitle IDs so PlaybackActivity auto-downloads & mounts them!
-                    List<FolderMediaHelper.SiblingItem> matchedSubs =
-                            FolderMediaHelper.findMatchingSubtitles(item.name, siblings);
-                    if (!matchedSubs.isEmpty()) {
-                        ArrayList<String> cIds = new ArrayList<>();
-                        ArrayList<String> cSpaces = new ArrayList<>();
-                        ArrayList<String> cNames = new ArrayList<>();
-                        for (FolderMediaHelper.SiblingItem sub : matchedSubs) {
-                            if (!sub.id.isEmpty()) {
-                                cIds.add(sub.id);
-                                cSpaces.add(sub.space);
-                                cNames.add(sub.name);
-                            }
-                        }
-                        if (!cIds.isEmpty()) {
-                            play.putStringArrayListExtra(CoreBridge.EXTRA_CLOUD_SUB_IDS, cIds);
-                            play.putStringArrayListExtra(CoreBridge.EXTRA_CLOUD_SUB_SPACES, cSpaces);
-                            play.putStringArrayListExtra(CoreBridge.EXTRA_CLOUD_SUB_NAMES, cNames);
-                        }
-                    }
                     startActivity(play);
                 });
             } catch (QuarkDrive.AuthExpiredException e) {
-                LumaApp.runMain(() -> handleAuthExpired(MODE_QUARK, e.getMessage()));
+                LumaApp.runMain(() -> {
+                    if (request == mediaRequest) handleAuthExpired(MODE_QUARK, e.getMessage());
+                });
             } catch (XunleiCatalog.HttpFailure e) {
                 LumaApp.runMain(() -> {
+                    if (request != mediaRequest) return;
                     if (e.status == 401) handleAuthExpired(MODE_XUNLEI, e.getMessage());
                     else LumaTheme.toast(this, e.getMessage());
                 });
             } catch (Exception e) {
-                LumaApp.runMain(() -> LumaTheme.toast(
-                        this, e.getMessage() == null ? "无法解析云盘播放链接" : e.getMessage()));
+                LumaApp.runMain(() -> {
+                    if (request == mediaRequest) LumaTheme.toast(
+                            this, e.getMessage() == null ? "无法解析云盘播放链接" : e.getMessage());
+                });
             }
         });
     }
 
     private void promptXunleiVariants(DirItem item) {
         if (!MODE_XUNLEI.equals(mode)) return;
-        LumaTheme.toast(this, "正在获取迅雷云盘多清晰度版本…");
+        final int request = ++mediaRequest;
+        LumaTheme.toast(this, "正在读取可用版本…");
         LumaApp.runIo(() -> {
             try {
                 XunleiCatalog catalog = XunleiAuth.restoreCatalog(getApplicationContext());
                 if (catalog == null) throw new IOException("迅雷未登录");
                 List<XunleiCatalog.Variant> variants = catalog.variants(item.id, item.space);
                 LumaApp.runMain(() -> {
+                    if (request != mediaRequest || isFinishing() || isDestroyed()) return;
                     if (variants.isEmpty()) {
                         LumaTheme.toast(this, "暂无可选清晰度版本");
                         return;
@@ -1088,21 +1106,20 @@ public final class BrowserActivity extends Activity {
                     for (XunleiCatalog.Variant v : variants) {
                         labels.add(v.label + (v.original ? "  [原画高速]" : ""));
                     }
-                    TvDialogs.showOptions(this, "STREAM VARIANT · 选择播放版本", item.parsed.cleanTitle, labels, 0,
+                    TvDialogs.showOptions(this, "STREAM VARIANT · 选择播放版本", item.parsed.cleanTitle, labels, TvDialogs.NO_SELECTION,
                             idx -> activateItem(item, false, variants.get(idx).label));
                 });
             } catch (Exception e) {
-                LumaApp.runMain(() -> LumaTheme.toast(this, e.getMessage() == null ? "获取版本失败" : e.getMessage()));
+                LumaApp.runMain(() -> {
+                    if (request == mediaRequest) LumaTheme.toast(
+                            this, e.getMessage() == null ? "获取版本失败" : e.getMessage());
+                });
             }
         });
     }
 
     private static final class XunleiUnauthedException extends java.io.IOException {
         XunleiUnauthedException(String msg) { super(msg); }
-    }
-
-    private static final class IOException extends java.io.IOException {
-        IOException(String msg) { super(msg); }
     }
 
     // ---- Permissions & SAF ----
@@ -1144,8 +1161,9 @@ public final class BrowserActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_REAUTH && resultCode == RESULT_OK) {
-            loadFolder(true);
+        if (requestCode == REQ_REAUTH) {
+            if (resultCode == RESULT_OK) loadFolder(true);
+            else if (visibleItems.isEmpty()) showLoadError("授权未完成，请点击顶部「刷新」重新连接。");
         } else if (requestCode == REQ_OPEN_SAF_TREE && resultCode == RESULT_OK && data != null && data.getData() != null) {
             Uri treeUri = data.getData();
             try {
@@ -1162,6 +1180,7 @@ public final class BrowserActivity extends Activity {
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             if (!backStack.isEmpty()) {
+                restoreChildId = currentFolderId;
                 Crumb prev = backStack.pop();
                 currentFolderId = prev.id;
                 currentFolderName = prev.name;
@@ -1178,6 +1197,8 @@ public final class BrowserActivity extends Activity {
         }
         if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
                 && (btnPlayPrimary.hasFocus() || btnPlayRestart.hasFocus() || btnPickVariant.hasFocus())) {
+            if (btnPlayPrimary.hasFocus() && btnPlayRestart.isShown()) return btnPlayRestart.requestFocus();
+            if (!btnPickVariant.hasFocus() && btnPickVariant.isShown()) return btnPickVariant.requestFocus();
             RecyclerView.ViewHolder vh = recyclerView.findViewHolderForAdapterPosition(lastFocusedAdapterPos);
             if (vh != null && vh.itemView != null) {
                 vh.itemView.requestFocus();
@@ -1195,25 +1216,29 @@ public final class BrowserActivity extends Activity {
             final TvFocusFrame frame;
             final TextView tvIndex;
             final ImageView ivIcon;
-            final LumaIcons.IconDrawable iconDrawable;
             final TextView tvTitle;
             final TextView tvSub;
             final TvProgressBar progressBar;
             final TextView tvSize;
             final TextView tvStatus;
 
-            VH(TvFocusFrame frame, TextView tvIndex, ImageView ivIcon, LumaIcons.IconDrawable iconDrawable,
+            VH(TvFocusFrame frame, TextView tvIndex, ImageView ivIcon,
                TextView tvTitle, TextView tvSub, TvProgressBar progressBar, TextView tvSize, TextView tvStatus) {
                 super(frame);
                 this.frame = frame;
                 this.tvIndex = tvIndex;
                 this.ivIcon = ivIcon;
-                this.iconDrawable = iconDrawable;
                 this.tvTitle = tvTitle;
                 this.tvSub = tvSub;
                 this.progressBar = progressBar;
                 this.tvSize = tvSize;
                 this.tvStatus = tvStatus;
+            }
+
+            void setIcon(int icon, int color) {
+                LumaIcons.IconDrawable drawable = LumaIcons.get(icon, color);
+                ivIcon.setImageDrawable(drawable);
+                frame.bindIcon(ivIcon, drawable, color);
             }
         }
 
@@ -1244,9 +1269,6 @@ public final class BrowserActivity extends Activity {
             inner.addView(tvIdx);
 
             ImageView iv = new ImageView(BrowserActivity.this);
-            LumaIcons.IconDrawable ic = LumaIcons.get(LumaIcons.FOLDER, theme.textSecondary);
-            iv.setImageDrawable(ic);
-            row.bindIcon(iv, ic, theme.textSecondary);
             int isz = LumaTheme.px(BrowserActivity.this, 32);
             LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(isz, isz);
             ilp.rightMargin = LumaTheme.px(BrowserActivity.this, 18);
@@ -1261,7 +1283,7 @@ public final class BrowserActivity extends Activity {
             LumaTheme.applyTextPx(tvT, BrowserActivity.this, 27);
             tvT.setTypeface(LumaTheme.TYPE_BOLD);
             tvT.setSingleLine(true);
-            tvT.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            tvT.setEllipsize(TextUtils.TruncateAt.END);
             row.bindText(tvT, theme.textPrimary);
             mid.addView(tvT);
 
@@ -1269,7 +1291,7 @@ public final class BrowserActivity extends Activity {
             LumaTheme.applyTextPx(tvS, BrowserActivity.this, 20);
             tvS.setTypeface(LumaTheme.TYPE_REGULAR);
             tvS.setSingleLine(true);
-            tvS.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            tvS.setEllipsize(TextUtils.TruncateAt.END);
             tvS.setPadding(0, LumaTheme.px(BrowserActivity.this, 4), 0, 0);
             row.bindText(tvS, theme.textSecondary);
             mid.addView(tvS);
@@ -1303,23 +1325,22 @@ public final class BrowserActivity extends Activity {
             rlp.bottomMargin = LumaTheme.px(BrowserActivity.this, theme.isMonolith() ? 4 : 12);
             row.setLayoutParams(rlp);
 
-            return new VH(row, tvIdx, iv, ic, tvT, tvS, pbar, tvSz, tvSt);
+            return new VH(row, tvIdx, iv, tvT, tvS, pbar, tvSz, tvSt);
         }
 
         @Override
         public void onBindViewHolder(@NonNull VH h, int position) {
             DirItem item = visibleItems.get(position);
             boolean isVid = !item.directory && FolderMediaHelper.isVideoFilename(item.name);
-            h.frame.setPaletteSeed(item.parsed.cleanTitle.isEmpty() ? item.name : item.parsed.cleanTitle);
+            h.frame.setPaletteSeed(item.label.title);
+            h.tvTitle.setText(item.label.title);
+            h.tvSub.setText(item.label.version);
+            h.tvSub.setVisibility(item.label.version.isEmpty() ? View.GONE : View.VISIBLE);
 
             if (item.directory || item.specialAction) {
                 h.tvIndex.setVisibility(View.GONE);
                 h.ivIcon.setVisibility(View.VISIBLE);
-                LumaIcons.IconDrawable nextIc = LumaIcons.get(
-                        item.specialAction ? LumaIcons.STORAGE : LumaIcons.FOLDER, theme.textSecondary);
-                h.ivIcon.setImageDrawable(nextIc);
-                h.tvTitle.setText(item.name);
-                h.tvSub.setVisibility(View.GONE);
+                h.setIcon(item.specialAction ? LumaIcons.STORAGE : LumaIcons.FOLDER, theme.textSecondary);
                 h.progressBar.setVisibility(View.GONE);
                 h.tvSize.setText("");
                 h.tvStatus.setText(item.specialAction ? "授权" : "目录 ›");
@@ -1332,43 +1353,35 @@ public final class BrowserActivity extends Activity {
                 } else {
                     h.tvIndex.setVisibility(View.GONE);
                     h.ivIcon.setVisibility(View.VISIBLE);
-                    h.ivIcon.setImageDrawable(LumaIcons.get(LumaIcons.VIDEO, theme.textSecondary));
+                    h.setIcon(LumaIcons.VIDEO, theme.textSecondary);
                 }
 
-                String mainTitle = !item.parsed.episodeBadge.isEmpty() && !item.parsed.cleanTitle.isEmpty()
-                        ? (item.parsed.cleanTitle + " · " + item.parsed.episodeBadge)
-                        : (item.parsed.cleanTitle.isEmpty() ? item.name : item.parsed.cleanTitle);
-                h.tvTitle.setText(mainTitle);
-                h.tvSub.setVisibility(View.VISIBLE);
                 h.tvSize.setText(CoreBridge.formatSize(item.size));
 
                 if (item.historyRow != null) {
                     boolean done = CoreBridge.historyIsCompleted(item.historyRow);
                     float ratio = CoreBridge.historyProgressRatio(item.historyRow);
                     if (done) {
-                        h.tvSub.setText(item.name);
                         h.progressBar.setVisibility(View.GONE);
                         h.tvStatus.setText("✓ 已看完");
                     } else {
                         long rem = Math.max(0L, item.historyRow.optLong("duration") - item.historyRow.optLong("position"));
-                        h.tvSub.setText("上次看到 · 剩余 " + CoreBridge.formatTime(rem));
+                        String version = item.label.version.isEmpty() ? "" : item.label.version + " · ";
+                        h.tvSub.setText(version + "剩余 " + CoreBridge.formatTime(rem));
+                        h.tvSub.setVisibility(View.VISIBLE);
                         h.progressBar.setVisibility(View.VISIBLE);
                         h.progressBar.setRatio(ratio);
                         h.tvStatus.setText(Math.round(ratio * 100f) + "%");
                     }
                 } else {
-                    h.tvSub.setText(item.name);
                     h.progressBar.setVisibility(View.GONE);
                     h.tvStatus.setText("");
                 }
             } else {
                 h.tvIndex.setVisibility(View.GONE);
                 h.ivIcon.setVisibility(View.VISIBLE);
-                h.ivIcon.setImageDrawable(LumaIcons.get(
-                        FolderMediaHelper.isSubtitleFilename(item.name) ? LumaIcons.SUBTITLE : LumaIcons.LIST,
-                        theme.textTertiary));
-                h.tvTitle.setText(item.name);
-                h.tvSub.setVisibility(View.GONE);
+                h.setIcon(FolderMediaHelper.isSubtitleFilename(item.name) ? LumaIcons.SUBTITLE : LumaIcons.LIST,
+                        theme.textTertiary);
                 h.progressBar.setVisibility(View.GONE);
                 h.tvSize.setText(CoreBridge.formatSize(item.size));
                 h.tvStatus.setText(FolderMediaHelper.isSubtitleFilename(item.name) ? "字幕" : "");
@@ -1395,6 +1408,14 @@ public final class BrowserActivity extends Activity {
                 }
             });
 
+            h.frame.setOnKeyListener((v, key, event) -> {
+                if (key != KeyEvent.KEYCODE_DPAD_RIGHT || item.specialAction) return false;
+                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                    showOriginalName(item);
+                }
+                return true;
+            });
+
             h.frame.setOnLongClickListener(v -> {
                 int pos = h.getBindingAdapterPosition();
                 if (pos == RecyclerView.NO_POSITION || pos >= visibleItems.size()) return false;
@@ -1405,7 +1426,7 @@ public final class BrowserActivity extends Activity {
                     opts.add("从头开始播放");
                     if (MODE_XUNLEI.equals(mode)) opts.add("选择清晰度版本…");
                     if (target.historyRow != null) opts.add("清除此片观看进度");
-                    TvDialogs.showOptions(BrowserActivity.this, "MEDIA OPTIONS · 影片操作", target.name, opts, 0, idx -> {
+                    TvDialogs.showOptions(BrowserActivity.this, "MEDIA OPTIONS · 影片操作", target.name, opts, TvDialogs.NO_SELECTION, idx -> {
                         String chosen = opts.get(idx);
                         if (chosen.startsWith("立即")) activateItem(target, false, null);
                         else if (chosen.startsWith("从头")) activateItem(target, true, null);
@@ -1427,5 +1448,21 @@ public final class BrowserActivity extends Activity {
         public int getItemCount() {
             return visibleItems.size();
         }
+    }
+
+    private void showOriginalName(DirItem item) {
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+                .setTitle(item.directory ? "完整目录名" : "完整文件名")
+                .setMessage(item.name)
+                .setPositiveButton("返回", null)
+                .show();
+        TextView message = dialog.findViewById(android.R.id.message);
+        if (message != null) {
+            LumaTheme.applyTextPx(message, this, 29);
+            message.setTextColor(theme.textPrimary);
+            message.setBreakStrategy(LineBreaker.BREAK_STRATEGY_SIMPLE);
+            message.setHyphenationFrequency(android.text.Layout.HYPHENATION_FREQUENCY_NONE);
+        }
+        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setTextColor(theme.accent);
     }
 }

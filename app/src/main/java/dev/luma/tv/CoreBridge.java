@@ -34,7 +34,7 @@ public final class CoreBridge {
     public static final String DRIVE_XUNLEI = WatchHistory.DRIVE_XUNLEI;
     public static final String DRIVE_QUARK = MediaHttp.QUARK_NATIVE;
     public static final String DRIVE_LOCAL = WatchHistory.DRIVE_LOCAL;
-    public static final String DRIVE_STREAM = "stream";
+    public static final String DRIVE_STREAM = WatchHistory.DRIVE_STREAM;
 
     public static final String EXTRA_CLOUD_SUB_IDS = "cloudSubIds";
     public static final String EXTRA_CLOUD_SUB_SPACES = "cloudSubSpaces";
@@ -311,14 +311,14 @@ public final class CoreBridge {
 
     private static long deleteRecursive(File f) {
         if (f == null || !f.exists()) return 0L;
+        if (!f.isDirectory()) {
+            long size = f.length();
+            return f.delete() ? size : 0L;
+        }
         long bytes = 0L;
-        if (f.isDirectory()) {
-            File[] kids = f.listFiles();
-            if (kids != null) {
-                for (File k : kids) bytes += deleteRecursive(k);
-            }
-        } else {
-            bytes += f.length();
+        File[] kids = f.listFiles();
+        if (kids != null) {
+            for (File k : kids) bytes += deleteRecursive(k);
         }
         f.delete();
         return bytes;

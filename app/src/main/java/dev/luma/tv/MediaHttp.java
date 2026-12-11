@@ -47,10 +47,14 @@ final class MediaHttp {
         @Override
         public Response intercept(Chain chain) throws IOException {
             Request input = chain.request();
-            QuarkDrive.Session session = QuarkDrive.loadSession(context);
             Request.Builder b = input.newBuilder()
-                    .header("Referer", "https://pan.quark.cn")
+                    .header("Referer", QuarkDrive.REFERER)
                     .header("User-Agent", QuarkDrive.USER_AGENT);
+            String host = input.url().host();
+            if (!input.url().isHttps() || !(host.equals("quark.cn") || host.endsWith(".quark.cn"))) {
+                return chain.proceed(b.removeHeader("Cookie").build());
+            }
+            QuarkDrive.Session session = QuarkDrive.loadSession(context);
             if (session != null && !session.cookie.isEmpty()) {
                 b.header("Cookie", session.cookie);
             }

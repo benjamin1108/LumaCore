@@ -2,16 +2,27 @@ package dev.luma.tv;
 
 import android.content.Context;
 import android.net.Uri;
+import android.os.Handler;
 import android.text.TextUtils;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
+import androidx.media3.common.Format;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.Renderer;
+import androidx.media3.exoplayer.audio.AudioOffloadSupport;
+import androidx.media3.exoplayer.audio.AudioRendererEventListener;
+import androidx.media3.exoplayer.audio.AudioSink;
+import androidx.media3.exoplayer.audio.DefaultAudioSink;
+import androidx.media3.exoplayer.audio.ForwardingAudioSink;
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import java.util.ArrayList;
 import java.util.Locale;
 
 /**
@@ -25,6 +36,11 @@ public final class LumaPlayerFactory {
 
     public static ExoPlayer create(
             Context context, Uri mediaUri, String driveId, String userAgent, boolean parallel) {
+        return create(context, mediaUri, driveId, userAgent, parallel, false);
+    }
+
+    static ExoPlayer create(
+            Context context, Uri mediaUri, String driveId, String userAgent, boolean parallel, boolean pcmOnly) {
         String effectiveUa = TextUtils.isEmpty(userAgent) ? "LumaCore/1.0" : userAgent;
         String scheme = mediaUri == null ? "" : mediaUri.getScheme();
         boolean isHttp = "https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme);
@@ -37,8 +53,8 @@ public final class LumaPlayerFactory {
                 : new OkHttpDataSource.Factory(MediaHttp.create(context, driveId)).setUserAgent(effectiveUa);
 
         DefaultDataSource.Factory sources = new DefaultDataSource.Factory(context, http);
-        DefaultRenderersFactory renderers =
-                new DefaultRenderersFactory(context).setEnableDecoderFallback(true);
+        DefaultRenderersFactory renderers = pcmOnly ? new PcmRenderersFactory(context) : new DefaultRenderersFactory(context);
+        renderers.setEnableDecoderFallback(true);
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
                 .setBufferDurationsMs(15_000, 50_000, 1_500, 2_500)
                 .build();
@@ -55,6 +71,47 @@ public final class LumaPlayerFactory {
         player.setAudioAttributes(audio, true);
         player.setHandleAudioBecomingNoisy(true);
         return player;
+    }
+
+    /** Sonic processes decoded integer PCM. Suppress compressed passthrough/offload only on this path. */
+    private static final class PcmRenderersFactory extends DefaultRenderersFactory {
+        PcmRenderersFactory(Context context) {
+            super(context);
+        }
+
+        @Override
+        protected void buildAudioRenderers(Context context, int extensionMode, MediaCodecSelector selector,
+                boolean enableDecoderFallback, AudioSink sink, Handler eventHandler,
+                AudioRendererEventListener listener, ArrayList<Renderer> out) {
+            // Append the FFmpeg audio fallback after MediaCodec. Keep the normal video renderer.
+            super.buildAudioRenderers(context, EXTENSION_RENDERER_MODE_ON, selector, enableDecoderFallback,
+                    sink, eventHandler, listener, out);
+        }
+
+        @Override
+        protected AudioSink buildAudioSink(Context context, boolean enableFloatOutput, boolean enableTrackSpeed) {
+            AudioSink pcm = new DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(false)
+                    .setEnableAudioTrackPlaybackParams(false)
+                    .build();
+            return new ForwardingAudioSink(pcm) {
+                @Override
+                public boolean supportsFormat(Format format) {
+                    return getFormatSupport(format) != AudioSink.SINK_FORMAT_UNSUPPORTED;
+                }
+
+                @Override
+                public int getFormatSupport(Format format) {
+                    return MimeTypes.AUDIO_RAW.equals(format.sampleMimeType)
+                            ? super.getFormatSupport(format) : AudioSink.SINK_FORMAT_UNSUPPORTED;
+                }
+
+                @Override
+                public AudioOffloadSupport getFormatOffloadSupport(Format format) {
+                    return AudioOffloadSupport.DEFAULT_UNSUPPORTED;
+                }
+            };
+        }
     }
 
     /** Returns live aggregate download speed in bytes/sec for parallel cloud streams. */

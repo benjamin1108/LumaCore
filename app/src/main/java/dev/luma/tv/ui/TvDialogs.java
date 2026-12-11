@@ -6,12 +6,16 @@ import android.content.Context;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -19,12 +23,15 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.util.List;
+import okhttp3.HttpUrl;
 
 /**
  * 10-foot D-pad modal dialog builders styled natively to LumaTheme
  * (context action menus, Xunlei password login, custom stream URL input, and picker sheets).
  */
 public final class TvDialogs {
+    public static final int NO_SELECTION = -1;
+    private enum InputKind { DEFAULT, STREAM, SUBTITLE_QUERY }
 
     public interface OptionCallback {
         void onSelect(int index);
@@ -43,11 +50,23 @@ public final class TvDialogs {
             List<String> labels,
             int selectedIndex,
             OptionCallback callback) {
+        showOptions(activity, kicker, title, labels, selectedIndex, callback, null);
+    }
+
+    public static void showOptions(
+            Activity activity,
+            String kicker,
+            String title,
+            List<String> labels,
+            int selectedIndex,
+            OptionCallback callback,
+            Runnable onDismiss) {
         if (activity == null || activity.isFinishing() || labels == null || labels.isEmpty()) return;
         LumaTheme t = LumaTheme.resolve(activity);
         Dialog dialog = createBaseDialog(activity);
+        if (onDismiss != null) dialog.setOnDismissListener(ignored -> onDismiss.run());
 
-        LinearLayout card = createModalCard(activity, t, 760);
+        LinearLayout card = createModalCard(activity, t, 860);
         if (!TextUtils.isEmpty(kicker)) {
             TextView kv = new TextView(activity);
             kv.setText(kicker);
@@ -70,12 +89,16 @@ public final class TvDialogs {
         card.addView(tvTitle);
 
         ScrollView scroll = new ScrollView(activity);
-        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setFocusable(false);
+        scroll.setScrollbarFadingEnabled(false);
+        scroll.setScrollBarStyle(View.SCROLLBARS_INSIDE_INSET);
+        int scrollInset = LumaTheme.px(activity, 4);
+        scroll.setPadding(0, scrollInset, 0, scrollInset);
         LinearLayout list = new LinearLayout(activity);
         list.setOrientation(LinearLayout.VERTICAL);
         list.setClipChildren(false);
         list.setClipToPadding(false);
-        int pad = LumaTheme.px(activity, 8);
+        int pad = LumaTheme.px(activity, 12);
         list.setPadding(pad, pad, pad, pad);
 
         TvFocusFrame initialFocus = null;
@@ -99,8 +122,8 @@ public final class TvDialogs {
             label.setText(labels.get(i));
             LumaTheme.applyTextPx(label, activity, 26);
             label.setTypeface(sel ? LumaTheme.TYPE_BOLD : LumaTheme.TYPE_MEDIUM);
-            label.setSingleLine(true);
-            label.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            label.setMaxLines(3);
+            label.setEllipsize(TextUtils.TruncateAt.END);
             row.bindText(label, t.textPrimary);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             inner.addView(label, lp);
@@ -132,7 +155,7 @@ public final class TvDialogs {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         card.addView(scroll, slp);
 
-        FrameLayout root = wrapCentered(activity, card);
+        FrameLayout root = wrapCentered(activity, card, false);
         dialog.setContentView(root);
         dialog.show();
         if (initialFocus != null) {
@@ -152,12 +175,33 @@ public final class TvDialogs {
             boolean passwordSecond,
             String confirmLabel,
             DualInputCallback callback) {
+        showDualInput(activity, kicker, title, hintFirst, initialFirst, hintSecond, initialSecond,
+                passwordSecond, confirmLabel, callback, InputKind.DEFAULT);
+    }
+
+    public static void showStreamInput(Activity activity, DualInputCallback callback) {
+        showDualInput(activity, "DIRECT STREAM · 网络串流直链", "播放并收藏网络视频直链",
+                "视频 URL（http / https）", "", "影片自定义标题（选填）", "", false,
+                "立即播放", callback, InputKind.STREAM);
+    }
+
+    public static void showSubtitleQuery(Activity activity, String initialQuery, DualInputCallback callback) {
+        showDualInput(activity, null, "搜索在线字幕", "输入片名或剧集名", initialQuery,
+                null, null, false, "搜索", callback, InputKind.SUBTITLE_QUERY);
+    }
+
+    private static void showDualInput(
+            Activity activity, String kicker, String title, String hintFirst, String initialFirst,
+            String hintSecond, String initialSecond, boolean passwordSecond, String confirmLabel,
+            DualInputCallback callback, InputKind kind) {
         if (activity == null || activity.isFinishing()) return;
         LumaTheme t = LumaTheme.resolve(activity);
         Dialog dialog = createBaseDialog(activity);
         if (dialog.getWindow() != null) {
-            dialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM);
-            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
+            dialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+                    | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
+                    | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         }
 
         LinearLayout card = createModalCard(activity, t, 860);
@@ -181,6 +225,15 @@ public final class TvDialogs {
         card.addView(tvTitle);
 
         EditText input1 = createStyledInput(activity, t, hintFirst, initialFirst, false);
+        if (kind == InputKind.STREAM) {
+            input1.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
+                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            input1.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_FORCE_ASCII);
+        } else if (kind == InputKind.SUBTITLE_QUERY) {
+            input1.setInputType(InputType.TYPE_CLASS_TEXT);
+            input1.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            input1.setSelectAllOnFocus(true);
+        }
         LinearLayout.LayoutParams ilp1 = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         ilp1.bottomMargin = LumaTheme.px(activity, 16);
@@ -189,6 +242,7 @@ public final class TvDialogs {
         final EditText input2;
         if (hintSecond != null) {
             input2 = createStyledInput(activity, t, hintSecond, initialSecond, passwordSecond);
+            if (kind == InputKind.STREAM) input2.setInputType(InputType.TYPE_CLASS_TEXT);
             LinearLayout.LayoutParams ilp2 = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             ilp2.bottomMargin = LumaTheme.px(activity, 24);
@@ -214,14 +268,50 @@ public final class TvDialogs {
         btnOk.setOnClickListener(v -> {
             String v1 = input1.getText() == null ? "" : input1.getText().toString().trim();
             String v2 = input2 == null || input2.getText() == null ? "" : input2.getText().toString();
+            if (kind == InputKind.SUBTITLE_QUERY && v1.isEmpty()) {
+                input1.requestFocus();
+                input1.setError("请输入片名或剧集名");
+                return;
+            }
+            if (kind == InputKind.STREAM) {
+                Uri uri = Uri.parse(v1).normalizeScheme();
+                if (!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme()))
+                        || TextUtils.isEmpty(uri.getHost()) || HttpUrl.parse(v1) == null) {
+                    input1.requestFocus();
+                    input1.setError("请输入包含主机名或 IP 的 HTTP 或 HTTPS 视频地址");
+                    return;
+                }
+                v1 = uri.toString();
+            }
             dialog.dismiss();
             if (callback != null) callback.onSubmit(v1, v2);
         });
         actions.addView(btnOk, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(activity, 68)));
+        if (kind == InputKind.SUBTITLE_QUERY) {
+            btnOk.setId(View.generateViewId());
+            input1.setNextFocusDownId(btnOk.getId());
+            input1.setOnEditorActionListener((v, action, event) -> {
+                if (action == EditorInfo.IME_ACTION_SEARCH || action == EditorInfo.IME_ACTION_DONE) {
+                    return btnOk.performClick();
+                }
+                if (event != null && (event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                        || event.getKeyCode() == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+                    if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) btnOk.performClick();
+                    return true;
+                }
+                return false;
+            });
+        }
 
         card.addView(actions);
-        dialog.setContentView(wrapCentered(activity, card));
+        if (kind == InputKind.SUBTITLE_QUERY) {
+            // Floating TV keyboards cover the lower half without resizing the dialog window.
+            FrameLayout.LayoutParams box = (FrameLayout.LayoutParams) card.getLayoutParams();
+            box.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            box.topMargin = LumaTheme.px(activity, 68);
+        }
+        dialog.setContentView(wrapCentered(activity, card, true));
         dialog.show();
         input1.post(input1::requestFocus);
     }
@@ -259,7 +349,7 @@ public final class TvDialogs {
         return et;
     }
 
-    private static TvFocusFrame createModalButton(Context c, LumaTheme t, String text, boolean primary) {
+    static TvFocusFrame createModalButton(Context c, LumaTheme t, String text, boolean primary) {
         TvFocusFrame btn = new TvFocusFrame(c, t, TvFocusFrame.Style.BUTTON, t.buttonRadiusPx);
         btn.setPrimaryAction(primary);
         btn.setSurfaceColors(primary ? 0x26FFFFFF : 0x14FFFFFF, t.surfaceBorder);
@@ -275,7 +365,7 @@ public final class TvDialogs {
         return btn;
     }
 
-    private static Dialog createBaseDialog(Activity activity) {
+    static Dialog createBaseDialog(Activity activity) {
         Dialog d = new Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
         Window w = d.getWindow();
         if (w != null) {
@@ -285,11 +375,11 @@ public final class TvDialogs {
         return d;
     }
 
-    private static LinearLayout createModalCard(Context c, LumaTheme t, int width1080) {
+    static LinearLayout createModalCard(Context c, LumaTheme t, int width1080) {
         LinearLayout card = new LinearLayout(c);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setClipChildren(false);
-        card.setClipToPadding(false);
+        card.setClipChildren(true);
+        card.setClipToPadding(true);
         int pad = LumaTheme.px(c, 40);
         card.setPadding(pad, pad, pad, pad);
 
@@ -304,14 +394,21 @@ public final class TvDialogs {
         return card;
     }
 
-    private static FrameLayout wrapCentered(Context c, LinearLayout card) {
+    static FrameLayout wrapCentered(Context c, LinearLayout card, boolean inputForm) {
         FrameLayout root = new FrameLayout(c);
-        root.setClipChildren(false);
-        root.setClipToPadding(false);
-        int maxH = LumaTheme.px(c, 940);
-        card.setMinimumWidth(LumaTheme.px(c, 640));
-        root.setPadding(0, LumaTheme.px(c, 54), 0, LumaTheme.px(c, 54));
-        root.addView(card);
+        int inset = LumaTheme.px(c, inputForm ? 28 : 54);
+        root.setPadding(0, inset, 0, inset);
+        if (inputForm) {
+            // A landscape TV keyboard can take up most of the available height.
+            FrameLayout.LayoutParams box = (FrameLayout.LayoutParams) card.getLayoutParams();
+            ScrollView scroll = new ScrollView(c);
+            scroll.setFocusable(false);
+            scroll.addView(card, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            root.addView(scroll, box);
+        } else {
+            root.addView(card);
+        }
         return root;
     }
 }

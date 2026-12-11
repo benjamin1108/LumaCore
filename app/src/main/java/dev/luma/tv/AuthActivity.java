@@ -35,10 +35,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class AuthActivity extends Activity {
     public static final String EXTRA_DRIVE = "driveId";
     public static final String EXTRA_OPEN_ON_SUCCESS = "openBrowserOnSuccess";
+    static final String EXTRA_REAUTHORIZE = "reauthorize";
 
     private LumaTheme theme;
     private String activeDrive = CoreBridge.DRIVE_QUARK;
     private boolean openBrowserOnSuccess = true;
+    private boolean reauthorize;
 
     private final AtomicInteger pollGeneration = new AtomicInteger(0);
     private volatile boolean active = false;
@@ -80,6 +82,7 @@ public final class AuthActivity extends Activity {
             activeDrive = req;
         }
         openBrowserOnSuccess = getIntent().getBooleanExtra(EXTRA_OPEN_ON_SUCCESS, true);
+        reauthorize = getIntent().getBooleanExtra(EXTRA_REAUTHORIZE, false);
         rebuildUi();
     }
 
@@ -455,20 +458,26 @@ public final class AuthActivity extends Activity {
         boolean xl = isXunlei();
         tabXunlei.setSelectedState(xl);
         tabQuark.setSelectedState(!xl);
+        tabXunlei.setVisibility(reauthorize && !xl ? View.GONE : View.VISIBLE);
+        tabQuark.setVisibility(reauthorize && xl ? View.GONE : View.VISIBLE);
         qrView.setCenterIcon(xl ? LumaIcons.XUNLEI : LumaIcons.QUARK);
 
         tvTitle.setText(xl ? "连接迅雷云盘" : "连接夸克网盘");
-        boolean hasSession = xl ? XunleiAuth.hasSession(this) : QuarkDrive.hasSession(this);
+        boolean hasSession;
         String nick = "";
         if (xl) {
             XunleiAuth.Session s = XunleiAuth.loadSession(this);
+            hasSession = s != null;
             if (s != null) nick = TextUtils.isEmpty(s.displayName) ? s.userId : s.displayName;
         } else {
             QuarkDrive.Session s = QuarkDrive.loadSession(this);
+            hasSession = s != null;
             if (s != null) nick = s.displayName;
         }
 
-        if (hasSession) {
+        if (reauthorize) {
+            tvSubtitle.setText("网盘登录已失效，请重新授权。成功后将返回当前目录。");
+        } else if (hasSession) {
             tvSubtitle.setText("当前已登录账号：" + (TextUtils.isEmpty(nick) ? "已授权用户" : nick)
                     + "。你可以直接进入网盘目录，或重新扫码切换账号。");
         } else {
@@ -483,7 +492,7 @@ public final class AuthActivity extends Activity {
         stepTitles[2].setText("在手机上点击「确认登录」");
 
         btnPassword.setVisibility(xl ? View.VISIBLE : View.GONE);
-        btnEnterDrive.setVisibility(hasSession ? View.VISIBLE : View.GONE);
+        btnEnterDrive.setVisibility(hasSession && !reauthorize ? View.VISIBLE : View.GONE);
         btnLogout.setVisibility(hasSession ? View.VISIBLE : View.GONE);
         setStepVisualState(1);
     }
@@ -563,9 +572,9 @@ public final class AuthActivity extends Activity {
                         setStepVisualState(3);
                     });
                 } else if (res.state == XunleiAuth.PollState.AUTHORIZED) {
-                    String name = res.session != null && !TextUtils.isEmpty(res.session.displayName)
-                            ? res.session.displayName : "迅雷用户";
-                    LumaApp.runMain(() -> onLoginSuccess(CoreBridge.DRIVE_XUNLEI, name));
+                    LumaApp.runMain(() -> {
+                        if (gen == pollGeneration.get()) onLoginSuccess(CoreBridge.DRIVE_XUNLEI);
+                    });
                     return;
                 } else if (res.state == XunleiAuth.PollState.EXPIRED || res.state == XunleiAuth.PollState.DENIED) {
                     String msg = TextUtils.isEmpty(res.message) ? "二维码已失效" : res.message;
@@ -582,6 +591,7 @@ public final class AuthActivity extends Activity {
         } catch (Exception e) {
             if (gen != pollGeneration.get()) return;
             LumaApp.runMain(() -> {
+                if (gen != pollGeneration.get()) return;
                 tvStatusHeadline.setText("二维码获取失败");
                 tvStatusSub.setText(e.getMessage() == null ? "请检查网络连接后重试" : e.getMessage());
             });
@@ -609,9 +619,9 @@ public final class AuthActivity extends Activity {
                 QuarkDrive.PollResult res = QuarkDrive.pollQrToken(getApplicationContext(), qt.token);
                 if (gen != pollGeneration.get()) return;
                 if (res.state == QuarkDrive.PollState.AUTHORIZED) {
-                    String name = res.session != null && !TextUtils.isEmpty(res.session.displayName)
-                            ? res.session.displayName : "夸克用户";
-                    LumaApp.runMain(() -> onLoginSuccess(CoreBridge.DRIVE_QUARK, name));
+                    LumaApp.runMain(() -> {
+                        if (gen == pollGeneration.get()) onLoginSuccess(CoreBridge.DRIVE_QUARK);
+                    });
                     return;
                 } else if (res.state == QuarkDrive.PollState.EXPIRED) {
                     LumaApp.runMain(() -> {
@@ -628,6 +638,7 @@ public final class AuthActivity extends Activity {
         } catch (Exception e) {
             if (gen != pollGeneration.get()) return;
             LumaApp.runMain(() -> {
+                if (gen != pollGeneration.get()) return;
                 tvStatusHeadline.setText("夸克二维码获取失败");
                 tvStatusSub.setText(e.getMessage() == null ? "请检查网络连接后重试" : e.getMessage());
             });
@@ -650,19 +661,24 @@ public final class AuthActivity extends Activity {
                         LumaTheme.toast(this, "请输入完整的账号与密码");
                         return;
                     }
+                    final int gen = pollGeneration.incrementAndGet();
+                    qrView.setQrContent(null);
+                    qrExpiresAtMs = 0L;
+                    tvDeviceCode.setText("");
                     tvStatusHeadline.setText("正在验证迅雷账号…");
                     tvStatusSub.setText("正在生成安全设备签名并换取访问令牌");
                     LumaApp.runIo(() -> {
                         try {
-                            XunleiAuth.Session s = XunleiAuth.loginWithPassword(getApplicationContext(), user, pass);
-                            String name = TextUtils.isEmpty(s.displayName) ? user : s.displayName;
-                            LumaApp.runMain(() -> onLoginSuccess(CoreBridge.DRIVE_XUNLEI, name));
+                            XunleiAuth.loginWithPassword(getApplicationContext(), user, pass);
+                            LumaApp.runMain(() -> {
+                                if (gen == pollGeneration.get()) onLoginSuccess(CoreBridge.DRIVE_XUNLEI);
+                            });
                         } catch (Exception e) {
                             LumaApp.runMain(() -> {
+                                if (gen != pollGeneration.get()) return;
                                 String err = e.getMessage() == null ? "登录失败" : e.getMessage();
                                 tvStatusHeadline.setText("密码登录未通过");
                                 tvStatusSub.setText(err);
-                                LumaTheme.toast(this, err);
                             });
                         }
                     });
@@ -672,19 +688,16 @@ public final class AuthActivity extends Activity {
     private void logoutCurrentDrive() {
         if (isXunlei()) {
             XunleiAuth.clearSession(this);
-            LumaTheme.toast(this, "已退出迅雷云盘账号");
         } else {
             QuarkDrive.clearSession(this);
-            LumaTheme.toast(this, "已退出夸克网盘账号");
         }
         syncProviderLabels();
         startQrSession();
     }
 
-    private void onLoginSuccess(String driveId, String displayName) {
+    private void onLoginSuccess(String driveId) {
         pollGeneration.incrementAndGet();
         setStepVisualState(4);
-        LumaTheme.toast(this, "已连接" + (CoreBridge.DRIVE_XUNLEI.equals(driveId) ? "迅雷云盘：" : "夸克网盘：") + displayName);
         setResult(RESULT_OK, new Intent().putExtra(EXTRA_DRIVE, driveId));
         if (openBrowserOnSuccess) {
             openDriveBrowserAndFinish();

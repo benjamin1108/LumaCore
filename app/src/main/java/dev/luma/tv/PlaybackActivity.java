@@ -14,9 +14,9 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import androidx.annotation.NonNull;
@@ -28,10 +28,15 @@ import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Player;
 import androidx.media3.common.TrackGroup;
 import androidx.media3.common.TrackSelectionOverride;
+import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.Tracks;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.text.Cue;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.ExoPlaybackException;
+import androidx.media3.exoplayer.analytics.AnalyticsListener;
+import androidx.media3.exoplayer.audio.AudioSink;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.CaptionStyleCompat;
 import androidx.media3.ui.SubtitleView;
@@ -43,13 +48,22 @@ import dev.luma.tv.ui.LumaIcons;
 import dev.luma.tv.ui.LumaTheme;
 import dev.luma.tv.ui.TvDialogs;
 import dev.luma.tv.ui.TvFocusFrame;
+import dev.luma.tv.ui.TvNotice;
+import dev.luma.tv.ui.TvPreferenceRow;
+import java.io.File;
+import java.io.IOException;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.json.JSONObject;
 
 /**
  * Flagship 4K Android TV Cinema Player built on LumaPlayerFactory (Media3 ExoPlayer 1.8.0):
@@ -60,7 +74,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * - Full sibling episode queue, Auto-Play Next, and DLNA CastSession.Player integration.
  */
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
-public final class PlaybackActivity extends Activity implements CastSession.Player {
+public final class PlaybackActivity extends Activity implements CastSession.Player, TvNotice.Host {
 
     private static final int DRAWER_SUBTITLE = 0;
     private static final int DRAWER_AUDIO = 1;
@@ -78,6 +92,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         final String cloudFileId;
         final String cloudSpace;
         CoreBridge.SubtitleDeck loadedDeck;
+        JSONObject onlineChoice;
+        boolean failedAutoLoad;
 
         ExternalSubOption(String label, String tag, String localOrHttpUri, String cloudFileId, String cloudSpace,
                           CoreBridge.SubtitleDeck preloaded) {
@@ -108,6 +124,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
     private LumaTheme theme;
     private ExoPlayer player;
+    private Player.Listener playerListener;
+    private boolean activityPaused;
     private final AtomicInteger mediaSessionGen = new AtomicInteger(0);
 
     // Active Media State
@@ -133,18 +151,35 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private ArrayList<String> playlistUris = new ArrayList<>();
     private ArrayList<String> playlistFileIds = new ArrayList<>();
     private ArrayList<String> playlistSpaces = new ArrayList<>();
-    private ArrayList<String> playlistSubUris = new ArrayList<>();
-    private ArrayList<String> playlistSubNames = new ArrayList<>();
     private int playlistIndex = -1;
 
     // Cloud variants & subtitle tracks
     private final List<XunleiCatalog.Variant> cloudVariants = new ArrayList<>();
     private final List<ExternalSubOption> externalSubs = new ArrayList<>();
     private int activeExternalSubIdx = -1;
+    private ExternalSubOption pendingSubtitle;
+    private SubtitleMemory subtitleMemory;
+    private String subtitleMovieKey = "";
+    private JSONObject rememberedSubtitle, activeEmbeddedChoice;
+    private boolean subtitleChoiceStarted, manualSubtitleControl, reapplyEmbeddedChoice, waitingForEmbeddedChoice;
+    private volatile int autoSubtitleAttempt;
+    private enum SubtitlePage { TRACKS, SEARCHING, RESULTS, LANGUAGES, SEARCH_ERROR, DOWNLOADING, DOWNLOAD_ERROR }
+    private SubtitlePage subtitlePage = SubtitlePage.TRACKS;
+    private int subtitleRequest = 0;
+    private List<SubtitleSearch.Hit> subtitleHits = Collections.emptyList();
+    private final Map<String, List<Integer>> subtitleLanguages = new LinkedHashMap<>();
+    private String subtitleLanguage = "";
+    private static final String LANGUAGE_FILTER = "筛选语言";
+    private final Map<String, ExternalSubOption> downloadedSubs = new LinkedHashMap<>();
+    private String subtitleQuery = "", subtitleError = "";
+    private boolean manualSubtitleQuery;
+    private int selectedHit;
     private CoreBridge.SubtitleDeck activeSidecarDeck = null;
     private long subtitleOffsetMs = 0L;
     private boolean subtitlesDisabled = false;
     private float currentSpeed = 1.0f;
+    private boolean pcmOnlyPlayer, stretchableOutput;
+    private TrackSelectionOverride nativeAudioOverride;
     private int currentAspectMode = 0;
     private float naturalVideoAspect = 16f / 9f;
     private String liveVideoSpec = "";
@@ -156,15 +191,30 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     // UI Views
     private AspectRatioFrameLayout aspectFrame;
     private SurfaceView surfaceView;
+    private WatchArtwork.Capture watchCapture;
     private SubtitleView embeddedSubtitleView;
+    private SubtitleView bitmapSubtitleView;
+    private List<Cue> embeddedTextCues = Collections.emptyList();
+    private BilingualSubtitles subtitleStyle;
+    private FrameLayout playerRoot;
+    private FrameLayout playbackNoticeArea;
+    private FrameLayout drawerSubtitleArea;
+    private LinearLayout sidecarStack;
+    private boolean previewInDrawer;
     private TextView sidecarSubtitleView;
+    private List<Cue> lastRenderedSidecarCues = Collections.emptyList();
+    private boolean showingPositionedSidecar;
     private TextView subtitlePreviewTag;
     private LinearLayout loadingOverlay;
     private TextView tvLoadingStatus;
+    private TvFocusFrame btnRetry;
     private TextView quickSeekPill;
 
     // OSD Layer
     private FrameLayout osdLayer;
+    private FrameLayout osdNoticeArea;
+    private FrameLayout osdSubtitleArea;
+    private View osdDock;
     private boolean osdVisible = false;
     private TextView tvOsdTitle;
     private TextView tvOsdEpisode;
@@ -180,10 +230,9 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private LumaIcons.IconDrawable playPauseDrawable;
     private TvFocusFrame btnPrevEp;
     private TvFocusFrame btnNextEp;
-    private TextView tvMonolithTechVideo;
-    private TextView tvMonolithTechAudio;
-    private TextView tvMonolithTechSub;
-    private TextView tvMonolithTechFile;
+    private TvFocusFrame btnSpeedShortcut;
+    private TextView speedShortcutLabel;
+    private TextView osdMediaDetails;
 
     // Settings Drawer Layer
     private FrameLayout drawerLayer;
@@ -191,6 +240,14 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private int activeDrawerTab = DRAWER_SUBTITLE;
     private final TvFocusFrame[] drawerTabs = new TvFocusFrame[6];
     private LinearLayout drawerBodyHost;
+    private ScrollView drawerScroll;
+    private LinearLayout resultToolbar;
+    private TextView resultQueryLabel, resultCountLabel, resultKeyHint;
+    private TvFocusFrame resultEdit, resultFilter;
+    private int scrollBeforeLanguagePicker;
+    private TextView drawerBackHint;
+    private boolean rebuildingDrawer;
+    private View drawerOpener;
     private TextView tvDrawerLeftStatus;
     private TextView tvMonolithCueDelta;
 
@@ -224,6 +281,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        subtitleMemory = new SubtitleMemory(getApplicationContext());
         LumaTheme.configureWindow(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
@@ -245,6 +303,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     @Override
     protected void onResume() {
         super.onResume();
+        activityPaused = false;
         LumaTheme.configureWindow(this);
         LumaApp.MAIN.removeCallbacks(uiTick);
         LumaApp.MAIN.removeCallbacks(subtitleTick);
@@ -254,8 +313,14 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
     @Override
     protected void onPause() {
+        activityPaused = true;
+        sampleWatchArtwork(true);
+        if (subtitlePage == SubtitlePage.SEARCHING || subtitlePage == SubtitlePage.DOWNLOADING) {
+            leaveSubtitlePage();
+            renderDrawerBody(false);
+        }
         saveWatchProgressNow();
-        if (player != null && player.isPlaying() && !castMode) {
+        if (player != null && !castMode) {
             player.pause();
         }
         super.onPause();
@@ -277,6 +342,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         if (castMode) {
             CastSession.get().detach(this);
         }
+        // A submitted final copy can finish after this activity's surface is retired.
+        watchCapture = null;
         releasePlayer();
         super.onDestroy();
     }
@@ -288,6 +355,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private void buildPlayerUi() {
         theme = LumaTheme.resolve(this);
         FrameLayout root = new FrameLayout(this);
+        playerRoot = root;
         root.setBackgroundColor(Color.BLACK);
         root.setClipChildren(false);
 
@@ -298,21 +366,23 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
         root.addView(aspectFrame, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+        playbackNoticeArea = new FrameLayout(this);
+        root.addView(playbackNoticeArea, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // 2. Embedded Media3 SubtitleView
+        // Bitmap tracks use video-frame coordinates even while the text preview occupies a side pane.
+        bitmapSubtitleView = new SubtitleView(this);
+        bitmapSubtitleView.setVisibility(View.GONE);
+        root.addView(bitmapSubtitleView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         embeddedSubtitleView = new SubtitleView(this);
-        embeddedSubtitleView.setStyle(new CaptionStyleCompat(
-                Color.WHITE,
-                Color.TRANSPARENT,
-                Color.TRANSPARENT,
-                CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW,
-                0xDD000000,
-                LumaTheme.TYPE_MEDIUM));
         root.addView(embeddedSubtitleView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // 3. Zero-Reload Sidecar Subtitle Overlay + Live Offset Tag
         LinearLayout subStack = new LinearLayout(this);
+        sidecarStack = subStack;
         subStack.setOrientation(LinearLayout.VERTICAL);
         subStack.setGravity(Gravity.CENTER_HORIZONTAL);
         subStack.setPadding(LumaTheme.px(this, 160), 0, LumaTheme.px(this, 160), 0);
@@ -329,9 +399,9 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
         sidecarSubtitleView = new TextView(this);
         sidecarSubtitleView.setGravity(Gravity.CENTER);
-        sidecarSubtitleView.setTypeface(LumaTheme.TYPE_MEDIUM);
-        sidecarSubtitleView.setTextColor(0xFFFFFFFF);
-        sidecarSubtitleView.setShadowLayer(LumaTheme.pxf(this, 10f), 0f, LumaTheme.pxf(this, 3f), 0xEE000000);
+        sidecarSubtitleView.setTypeface(LumaTheme.TYPE_REGULAR);
+        sidecarSubtitleView.setIncludeFontPadding(false);
+        sidecarSubtitleView.setShadowLayer(LumaTheme.pxf(this, 2.6f), 0f, LumaTheme.pxf(this, 1.4f), 0xF0181818);
         sidecarSubtitleView.setPadding(0, LumaTheme.px(this, 10), 0, 0);
         subStack.addView(sidecarSubtitleView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -361,7 +431,23 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         tvLoadingStatus.setTypeface(LumaTheme.TYPE_MEDIUM);
         LumaTheme.applyTabularNums(tvLoadingStatus);
         tvLoadingStatus.setTextColor(theme.textPrimary);
+        tvLoadingStatus.setGravity(Gravity.CENTER);
         loadingOverlay.addView(tvLoadingStatus);
+        btnRetry = createOsdControl(LumaIcons.RESTART, "重试播放", true);
+        btnRetry.setVisibility(View.GONE);
+        btnRetry.setOnClickListener(v -> {
+            releasePlayer();
+            if (isCloudDrive() && !TextUtils.isEmpty(fileId)) {
+                retriedExpiredUrl = true;
+                resolveAndStartCloudEpisode();
+            } else {
+                startExoPlayerWithCurrentUri();
+            }
+        });
+        LinearLayout.LayoutParams retryLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(this, 62));
+        retryLp.topMargin = LumaTheme.px(this, 20);
+        loadingOverlay.addView(btnRetry, retryLp);
         root.addView(loadingOverlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
@@ -417,6 +503,9 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 new int[] {0xEE000000, 0x99000000, 0x00000000}));
         layer.addView(botScrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, LumaTheme.px(this, 360), Gravity.BOTTOM));
+        osdSubtitleArea = new FrameLayout(this);
+        layer.addView(osdSubtitleArea, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         int padX = LumaTheme.px(this, 96);
         int padY = LumaTheme.px(this, 50);
@@ -455,6 +544,16 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         osdBadgeRow.setOrientation(LinearLayout.HORIZONTAL);
         osdBadgeRow.setPadding(0, LumaTheme.px(this, 12), 0, 0);
         titleCol.addView(osdBadgeRow);
+        if (theme.isMonolith()) {
+            osdMediaDetails = new TextView(this);
+            osdMediaDetails.setMaxLines(2);
+            osdMediaDetails.setEllipsize(TextUtils.TruncateAt.END);
+            osdMediaDetails.setTextColor(0xFFE1DFDA);
+            osdMediaDetails.setShadowLayer(LumaTheme.pxf(this, 4), 0, 1, 0xFF000000);
+            LumaTheme.applyTextPx(osdMediaDetails, this, 22);
+            osdMediaDetails.setPadding(0, LumaTheme.px(this, 12), LumaTheme.px(this, 30), 0);
+            titleCol.addView(osdMediaDetails);
+        }
 
         topHud.addView(titleCol, tclp);
 
@@ -494,8 +593,19 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         layer.addView(topHud, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
 
+        osdNoticeArea = new FrameLayout(this);
+        layer.addView(osdNoticeArea, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+        topHud.addOnLayoutChangeListener((v, l, t, r, bottom, oldL, oldT, oldR, oldBottom) -> {
+            if (bottom != oldBottom) osdNoticeArea.setTranslationY(bottom);
+        });
+
         // ---- Bottom Controls Deck (Theme-Specific Geometry!) ----
         LinearLayout bottomWrap = new LinearLayout(this);
+        osdDock = bottomWrap;
+        bottomWrap.addOnLayoutChangeListener((v, l, t, r, b, oldL, oldT, oldR, oldB) -> {
+            if (osdVisible && (t != oldT || b != oldB)) updateSubtitleInsets();
+        });
         bottomWrap.setOrientation(LinearLayout.VERTICAL);
         bottomWrap.setClipChildren(false);
         bottomWrap.setClipToPadding(false);
@@ -537,35 +647,39 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         bottomWrap.addView(seekBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, LumaTheme.px(this, 108)));
 
-        // Transport + Track Controls Bar
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setClipChildren(false);
-        bar.setClipToPadding(false);
+        LinearLayout bar = controlGroup(Gravity.CENTER);
         bar.setPadding(0, LumaTheme.px(this, 8), 0, 0);
+        LinearLayout left = controlGroup(Gravity.END);
+        LinearLayout right = controlGroup(Gravity.START);
+        bar.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        btnPlayPause = createPlayPauseControl();
+        btnPlayPause.setId(View.generateViewId());
+        btnPlayPause.setOnClickListener(v -> togglePlayPause());
+        bar.addView(btnPlayPause, osdControlLp(true));
+        bar.addView(right, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        seekBar.setNextFocusDownId(btnPlayPause.getId());
 
         if (theme.isMonolith()) {
             // Monolith Left: Giant Tabular Timecode
             LinearLayout timeStack = new LinearLayout(this);
             timeStack.setOrientation(LinearLayout.VERTICAL);
-            timeStack.setPadding(0, 0, LumaTheme.px(this, 36), 0);
+            timeStack.setPadding(0, 0, LumaTheme.px(this, 8), 0);
 
             tvTimeCurrent = new TextView(this);
-            LumaTheme.applyTextPx(tvTimeCurrent, this, 64);
+            LumaTheme.applyTextPx(tvTimeCurrent, this, 46);
             tvTimeCurrent.setTypeface(LumaTheme.TYPE_LIGHT);
             LumaTheme.applyTabularNums(tvTimeCurrent);
             tvTimeCurrent.setTextColor(theme.textPrimary);
             timeStack.addView(tvTimeCurrent);
 
             tvTimeTotal = new TextView(this);
-            LumaTheme.applyTextPx(tvTimeTotal, this, 21);
+            LumaTheme.applyTextPx(tvTimeTotal, this, 18);
             LumaTheme.applyTabularNums(tvTimeTotal);
             tvTimeTotal.setTextColor(theme.textSecondary);
             timeStack.addView(tvTimeTotal);
-            bar.addView(timeStack);
-        } else if (theme.isObsidian()) {
-            // Obsidian Left: Clean inline 34:21 / 58:40
+            left.addView(timeStack, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        } else {
+            // Keep elapsed and total time clear of the episode controls.
             LinearLayout inlineTime = new LinearLayout(this);
             inlineTime.setOrientation(LinearLayout.HORIZONTAL);
             tvTimeCurrent = new TextView(this);
@@ -580,109 +694,92 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             LumaTheme.applyTabularNums(tvTimeTotal);
             tvTimeTotal.setTextColor(0x88FFFFFF);
             inlineTime.addView(tvTimeTotal);
-            bar.addView(inlineTime, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            left.addView(inlineTime, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         }
 
-        // Transport Deck (Prev / Play-Pause / Next)
-        btnPrevEp = createOsdControl(LumaIcons.PREV, theme.isMonolith() ? "上一集" : "", false);
+        addOsdTool(left, LumaIcons.QUALITY, "画质", DRAWER_QUALITY);
+        addOsdTool(left, LumaIcons.AUDIO, "音轨", DRAWER_AUDIO);
+        addOsdTool(left, LumaIcons.SUBTITLE, "字幕", DRAWER_SUBTITLE);
+        btnPrevEp = createOsdControl(LumaIcons.PREV, "", false);
+        btnPrevEp.setContentDescription("上一集");
         btnPrevEp.setOnClickListener(v -> playAdjacentEpisode(-1));
-        bar.addView(btnPrevEp, osdControlLp(false));
+        left.addView(btnPrevEp, osdControlLp(false));
 
-        btnPlayPause = createPlayPauseControl();
-        btnPlayPause.setOnClickListener(v -> togglePlayPause());
-        bar.addView(btnPlayPause, osdControlLp(true));
+        int step = CinemaPrefs.seekStepSec(this);
+        addOsdSeek(left, -1, step);
+        addOsdSeek(right, 1, step);
 
-        btnNextEp = createOsdControl(LumaIcons.NEXT, theme.isMonolith() ? "下一集" : "", false);
+        btnNextEp = createOsdControl(LumaIcons.NEXT, "", false);
+        btnNextEp.setContentDescription("下一集");
         btnNextEp.setOnClickListener(v -> playAdjacentEpisode(1));
-        LinearLayout.LayoutParams nextLp = osdControlLp(false);
-        nextLp.rightMargin = LumaTheme.px(this, 24);
-        bar.addView(btnNextEp, nextLp);
+        right.addView(btnNextEp, osdControlLp(false));
+        btnSpeedShortcut = createOsdControl(LumaIcons.SPEED, "倍速", false);
+        btnSpeedShortcut.setSurfaceColors(theme.surface, theme.surfaceBorder);
+        btnSpeedShortcut.setOnClickListener(v -> openSettingsDrawer(DRAWER_SPEED));
+        refreshSpeedShortcut();
+        right.addView(btnSpeedShortcut, osdControlLp(false));
+        addOsdTool(right, LumaIcons.ASPECT, "画面", DRAWER_ASPECT);
+        addOsdTool(right, LumaIcons.LIST, "选集", DRAWER_EPISODES);
 
-        if (theme.isObsidian()) {
-            bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-        }
-
-        // Feature Pills (Subtitles / Audio / Quality / Speed / Aspect / Episodes)
-        boolean showTextInBar = !theme.isObsidian();
-        int[][] tools = {
-            {LumaIcons.SUBTITLE, DRAWER_SUBTITLE},
-            {LumaIcons.AUDIO, DRAWER_AUDIO},
-            {LumaIcons.QUALITY, DRAWER_QUALITY},
-            {LumaIcons.SPEED, DRAWER_SPEED},
-            {LumaIcons.ASPECT, DRAWER_ASPECT},
-            {LumaIcons.LIST, DRAWER_EPISODES}
-        };
-        String[] toolLabels = {"字幕", "音轨", "画质", "倍速", "画面", "选集"};
-        for (int i = 0; i < tools.length; i++) {
-            final int tabIdx = tools[i][1];
-            TvFocusFrame btn = createOsdControl(tools[i][0], showTextInBar ? toolLabels[i] : "", false);
-            btn.setOnClickListener(v -> openSettingsDrawer(tabIdx));
-            LinearLayout.LayoutParams tlp = osdControlLp(false);
-            if (i == tools.length - 1) tlp.rightMargin = 0;
-            bar.addView(btn, tlp);
-        }
-
-        if (theme.isAurora()) {
-            bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-            tvTimeCurrent = new TextView(this);
-            LumaTheme.applyTextPx(tvTimeCurrent, this, 26);
-            tvTimeCurrent.setTypeface(LumaTheme.TYPE_BOLD);
-            LumaTheme.applyTabularNums(tvTimeCurrent);
-            tvTimeCurrent.setTextColor(0xFFFFFFFF);
-            bar.addView(tvTimeCurrent);
-
-            tvTimeTotal = new TextView(this);
-            LumaTheme.applyTextPx(tvTimeTotal, this, 26);
-            LumaTheme.applyTabularNums(tvTimeTotal);
-            tvTimeTotal.setTextColor(0x88FFFFFF);
-            bar.addView(tvTimeTotal);
-        } else if (theme.isMonolith()) {
-            bar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
-            // Monolith Right: 4-row Technical Telemetry Matrix
-            LinearLayout matrix = new LinearLayout(this);
-            matrix.setOrientation(LinearLayout.VERTICAL);
-            matrix.setGravity(Gravity.END);
-            tvMonolithTechVideo = addMonolithMatrixRow(matrix);
-            tvMonolithTechAudio = addMonolithMatrixRow(matrix);
-            tvMonolithTechSub = addMonolithMatrixRow(matrix);
-            tvMonolithTechFile = addMonolithMatrixRow(matrix);
-            bar.addView(matrix);
-        }
-
+        tvTimeCurrent.setSingleLine();
+        tvTimeTotal.setSingleLine();
+        tvTimeTotal.setEllipsize(TextUtils.TruncateAt.END);
         bottomWrap.addView(bar);
         return layer;
     }
 
-    private TextView addMonolithMatrixRow(LinearLayout parent) {
-        TextView tv = new TextView(this);
-        LumaTheme.applyTextPx(tv, this, 18);
-        tv.setTypeface(LumaTheme.TYPE_MONO);
-        LumaTheme.applyTabularNums(tv);
-        tv.setTextColor(theme.textSecondary);
-        tv.setSingleLine(true);
-        tv.setPadding(0, LumaTheme.px(this, 2), 0, LumaTheme.px(this, 2));
-        parent.addView(tv);
-        return tv;
+    private LinearLayout controlGroup(int horizontalGravity) {
+        LinearLayout group = new LinearLayout(this);
+        group.setGravity(horizontalGravity | Gravity.CENTER_VERTICAL);
+        group.setBaselineAligned(false);
+        group.setClipChildren(false);
+        group.setClipToPadding(false);
+        return group;
+    }
+
+    private void addOsdTool(LinearLayout group, int icon, String label, int tab) {
+        TvFocusFrame button = createOsdControl(icon, theme.isObsidian() ? "" : label, false);
+        button.setContentDescription(label);
+        button.setOnClickListener(v -> openSettingsDrawer(tab));
+        group.addView(button, osdControlLp(false));
+    }
+
+    private void addOsdSeek(LinearLayout group, int direction, int seconds) {
+        TvFocusFrame button = createOsdControl(direction < 0 ? LumaIcons.REWIND : LumaIcons.FAST_FORWARD,
+                seconds + "s", false);
+        button.setContentDescription((direction < 0 ? "快退" : "快进") + seconds + "秒");
+        button.setOnClickListener(v -> triggerQuickSeek(direction));
+        group.addView(button, osdControlLp(false));
+    }
+
+    private static String speedLabel(float speed) {
+        return (speed == (int) speed ? Integer.toString((int) speed) : Float.toString(speed)) + "×";
+    }
+
+    private void refreshSpeedShortcut() {
+        if (speedShortcutLabel == null || btnSpeedShortcut == null) return;
+        String label = "倍速 " + speedLabel(currentSpeed);
+        speedShortcutLabel.setText(label);
+        btnSpeedShortcut.setContentDescription(label);
     }
 
     private LinearLayout.LayoutParams osdControlLp(boolean playCenter) {
         int h = LumaTheme.px(this, playCenter ? 68 : 58);
         int w = playCenter ? LumaTheme.px(this, 68) : ViewGroup.LayoutParams.WRAP_CONTENT;
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(w, h);
-        lp.rightMargin = LumaTheme.px(this, 12);
+        lp.leftMargin = lp.rightMargin = LumaTheme.px(this, 5);
         return lp;
     }
 
     private TvFocusFrame createPlayPauseControl() {
         TvFocusFrame f = new TvFocusFrame(this, theme, TvFocusFrame.Style.BUTTON, 999);
         f.setPrimaryAction(true);
-        f.setSurfaceColors(theme.isAurora() ? 0xFFFFFFFF : 0x26FFFFFF, theme.surfaceBorder);
+        f.setSurfaceColors(0x26FFFFFF, theme.surfaceBorder);
         ivPlayPause = new ImageView(this);
-        int iconCol = theme.isAurora() ? 0xFF0A0C18 : theme.textPrimary;
-        playPauseDrawable = LumaIcons.get(LumaIcons.PAUSE, iconCol);
+        playPauseDrawable = LumaIcons.get(LumaIcons.PAUSE, theme.textPrimary);
         ivPlayPause.setImageDrawable(playPauseDrawable);
-        if (!theme.isAurora()) f.bindIcon(ivPlayPause, playPauseDrawable, theme.textPrimary);
-        int sz = LumaTheme.px(this, 28);
+        f.bindIcon(ivPlayPause, playPauseDrawable, theme.textPrimary);
+        int sz = LumaTheme.px(this, 32);
         f.addView(ivPlayPause, new FrameLayout.LayoutParams(sz, sz, Gravity.CENTER));
         f.setNextFocusUpId(View.NO_ID);
         return f;
@@ -697,7 +794,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         LinearLayout inner = new LinearLayout(this);
         inner.setOrientation(LinearLayout.HORIZONTAL);
         inner.setGravity(Gravity.CENTER);
-        int padH = TextUtils.isEmpty(label) ? LumaTheme.px(this, 16) : LumaTheme.px(this, 18);
+        int padH = LumaTheme.px(this, 14);
         inner.setPadding(padH, 0, padH, 0);
 
         ImageView iv = new ImageView(this);
@@ -709,7 +806,9 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
         if (!TextUtils.isEmpty(label)) {
             TextView tv = new TextView(this);
+            if (iconId == LumaIcons.SPEED) speedShortcutLabel = tv;
             tv.setText(label);
+            tv.setSingleLine();
             LumaTheme.applyTextPx(tv, this, 21);
             tv.setTypeface(LumaTheme.TYPE_MEDIUM);
             tv.setPadding(LumaTheme.px(this, 8), 0, 0, 0);
@@ -761,7 +860,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         // Right Drawer Card
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setClipChildren(false);
+        panel.setClipChildren(true);
         panel.setClipToPadding(false);
         int pPad = LumaTheme.px(this, 36);
         panel.setPadding(pPad, pPad, pPad, pPad);
@@ -790,11 +889,10 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
         head.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
-        TextView hint = new TextView(this);
-        hint.setText("按返回键关闭");
-        LumaTheme.applyTextPx(hint, this, 20);
-        hint.setTextColor(theme.textTertiary);
-        head.addView(hint);
+        drawerBackHint = new TextView(this);
+        LumaTheme.applyTextPx(drawerBackHint, this, 20);
+        drawerBackHint.setTextColor(theme.textTertiary);
+        head.addView(drawerBackHint);
         panel.addView(head);
 
         // 6 Category Tabs Strip
@@ -823,9 +921,9 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             tab.bindText(tv, theme.textPrimary);
             tab.addView(tv, new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
-            tab.setOnClickListener(v -> selectDrawerTab(cIdx, false));
+            tab.setOnClickListener(v -> selectDrawerTab(cIdx, true));
             tab.setFocusObserver((f, hasFocus) -> {
-                if (hasFocus && activeDrawerTab != cIdx) {
+                if (hasFocus && !rebuildingDrawer && activeDrawerTab != cIdx) {
                     selectDrawerTab(cIdx, false);
                 }
             });
@@ -837,24 +935,81 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         }
         tabScroll.addView(tabStrip);
         panel.addView(tabScroll);
+        panel.addView(buildResultToolbar());
 
         // Scrollable Drawer Body
         ScrollView bodyScroll = new ScrollView(this);
-        bodyScroll.setVerticalScrollBarEnabled(false);
-        bodyScroll.setClipChildren(false);
-        bodyScroll.setClipToPadding(false);
+        drawerScroll = bodyScroll;
+        bodyScroll.setVerticalScrollBarEnabled(true);
+        bodyScroll.setFocusable(false);
+        bodyScroll.setClipChildren(true);
+        bodyScroll.setClipToPadding(true);
 
         drawerBodyHost = new LinearLayout(this);
         drawerBodyHost.setOrientation(LinearLayout.VERTICAL);
         drawerBodyHost.setClipChildren(false);
         drawerBodyHost.setClipToPadding(false);
-        drawerBodyHost.setPadding(LumaTheme.px(this, 4), LumaTheme.px(this, 4), LumaTheme.px(this, 4), LumaTheme.px(this, 24));
+        drawerBodyHost.setPadding(LumaTheme.px(this, 12), LumaTheme.px(this, 8), LumaTheme.px(this, 12), LumaTheme.px(this, 24));
         bodyScroll.addView(drawerBodyHost);
         panel.addView(bodyScroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
+        drawerSubtitleArea = new FrameLayout(this);
+        FrameLayout.LayoutParams previewLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        previewLp.rightMargin = panelLp.width + margin;
+        layer.addView(drawerSubtitleArea, previewLp);
         layer.addView(panel, panelLp);
         return layer;
+    }
+
+    private View buildResultToolbar() {
+        resultToolbar = new LinearLayout(this);
+        resultToolbar.setOrientation(LinearLayout.VERTICAL);
+        resultToolbar.setClipChildren(false);
+        resultToolbar.setVisibility(View.GONE);
+        int inset = LumaTheme.px(this, 12);
+        resultToolbar.setPadding(inset, 0, inset, inset);
+
+        LinearLayout status = new LinearLayout(this);
+        status.setGravity(Gravity.CENTER_VERTICAL);
+        resultQueryLabel = new TextView(this);
+        resultQueryLabel.setSingleLine(true);
+        resultQueryLabel.setEllipsize(TextUtils.TruncateAt.END);
+        resultQueryLabel.setTypeface(LumaTheme.TYPE_BOLD);
+        LumaTheme.applyTextPx(resultQueryLabel, this, 24);
+        resultQueryLabel.setTextColor(theme.textPrimary);
+        status.addView(resultQueryLabel, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        resultCountLabel = new TextView(this);
+        resultCountLabel.setPadding(inset, 0, 0, 0);
+        LumaTheme.applyTextPx(resultCountLabel, this, 20);
+        resultCountLabel.setTextColor(theme.textSecondary);
+        status.addView(resultCountLabel);
+        resultToolbar.addView(status);
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.CENTER_VERTICAL);
+        actions.setClipChildren(false);
+        actions.setPadding(0, LumaTheme.px(this, 8), 0, 0);
+        actions.setClipToPadding(false);
+        int height = LumaTheme.px(this, 48);
+        resultEdit = createStepperPill("修改搜索片名", this::editSubtitleQuery);
+        actions.addView(resultEdit, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, height));
+        resultFilter = createStepperPill(LANGUAGE_FILTER, () -> {
+            scrollBeforeLanguagePicker = drawerScroll.getScrollY();
+            subtitlePage = SubtitlePage.LANGUAGES;
+            renderDrawerBody(true);
+        });
+        LinearLayout.LayoutParams filterLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, height);
+        filterLp.leftMargin = inset;
+        actions.addView(resultFilter, filterLp);
+        resultKeyHint = new TextView(this);
+        resultKeyHint.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        LumaTheme.applyTextPx(resultKeyHint, this, 18);
+        resultKeyHint.setTextColor(theme.textSecondary);
+        actions.addView(resultKeyHint, new LinearLayout.LayoutParams(0, height, 1f));
+        resultToolbar.addView(actions);
+        return resultToolbar;
     }
 
     // =========================================================================
@@ -866,6 +1021,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             finish();
             return;
         }
+        if (castMode && !intent.getBooleanExtra("cast", false)) CastSession.get().detach(this);
+        beginMediaChange();
         this.currentMediaIntent = new Intent(intent);
         Uri data = intent.getData();
         this.mediaUriString = data == null ? "" : data.toString();
@@ -877,7 +1034,9 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         this.parsedTitle = MediaTitleParser.parse(this.rawTitle);
 
         this.driveId = intent.getStringExtra("driveId");
-        if (TextUtils.isEmpty(this.driveId)) this.driveId = CoreBridge.DRIVE_LOCAL;
+        if (TextUtils.isEmpty(this.driveId)) this.driveId = WatchHistory.sourceForUri(data);
+        currentMediaIntent.putExtra("driveId", driveId);
+        currentMediaIntent.putExtra("title", rawTitle);
         this.fileId = intent.getStringExtra("fileId");
         if (this.fileId == null) this.fileId = "";
         this.fileSpace = intent.getStringExtra("fileSpace");
@@ -902,8 +1061,6 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         playlistUris = listExtra(intent, FolderMediaHelper.EXTRA_PLAYLIST_URIS);
         playlistFileIds = listExtra(intent, FolderMediaHelper.EXTRA_PLAYLIST_FILE_IDS);
         playlistSpaces = listExtra(intent, FolderMediaHelper.EXTRA_PLAYLIST_SPACES);
-        playlistSubUris = listExtra(intent, FolderMediaHelper.EXTRA_PLAYLIST_SUB_URIS);
-        playlistSubNames = listExtra(intent, FolderMediaHelper.EXTRA_PLAYLIST_SUB_NAMES);
         playlistIndex = intent.getIntExtra(FolderMediaHelper.EXTRA_PLAYLIST_INDEX, -1);
 
         // Collect sidecar subtitles (local/direct + cloud sibling IDs)
@@ -917,6 +1074,29 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         liveVideoSpec = "";
         liveAudioSpec = "";
 
+        readExternalSubtitles(intent);
+
+        refreshHeaderMetadata();
+        updateEpisodeTransportVisibility();
+
+        initializeSubtitleMemory();
+        if (castMode) {
+            CastSession.get().attach(this, mediaUriString);
+        }
+
+        if (TextUtils.isEmpty(mediaUriString) && !TextUtils.isEmpty(fileId) && isCloudDrive()) {
+            resolveAndStartCloudEpisode();
+        } else {
+            startExoPlayerWithCurrentUri();
+            if (CoreBridge.DRIVE_XUNLEI.equals(driveId) && !TextUtils.isEmpty(fileId)) {
+                prefetchXunleiVariantsQuietly();
+            }
+        }
+
+        if (drawerVisible) renderDrawerBody(true);
+    }
+
+    private void readExternalSubtitles(Intent intent) {
         ArrayList<String> sUris = intent.getStringArrayListExtra("subtitleUris");
         ArrayList<String> sNames = intent.getStringArrayListExtra("subtitleNames");
         if (sUris != null) {
@@ -942,27 +1122,6 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 externalSubs.add(new ExternalSubOption("外挂 · " + cnm, "云盘同目录匹配", "", cid, csp, null));
             }
         }
-
-        refreshHeaderMetadata();
-        updateEpisodeTransportVisibility();
-
-        if (castMode) {
-            CastSession.get().attach(this, mediaUriString);
-        }
-
-        if (TextUtils.isEmpty(mediaUriString) && !TextUtils.isEmpty(fileId) && isCloudDrive()) {
-            resolveAndStartCloudEpisode(false);
-        } else {
-            startExoPlayerWithCurrentUri();
-            if (CoreBridge.DRIVE_XUNLEI.equals(driveId) && !TextUtils.isEmpty(fileId)) {
-                prefetchXunleiVariantsQuietly();
-            }
-        }
-
-        // Auto-mount first matched sidecar subtitle!
-        if (!externalSubs.isEmpty()) {
-            activateExternalSubtitle(0, true);
-        }
     }
 
     private static ArrayList<String> listExtra(Intent i, String key) {
@@ -974,25 +1133,105 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         return CoreBridge.DRIVE_XUNLEI.equals(driveId) || CoreBridge.DRIVE_QUARK.equals(driveId);
     }
 
+    private void applyPlaybackSpeed(float speed) {
+        if (!(speed >= 0.5f && speed <= 3f) || currentSpeed == speed) return;
+        currentSpeed = speed;
+        if (player != null) {
+            boolean videoOnly = player.getPlaybackState() == Player.STATE_READY && !player.getCurrentTracks().containsType(C.TRACK_TYPE_AUDIO);
+            if ((speed == 1f && pcmOnlyPlayer) || (speed != 1f && !pcmOnlyPlayer && !stretchableOutput && !videoOnly)) {
+                rebuildForSpeed();
+            } else {
+                player.setPlaybackParameters(new PlaybackParameters(speed));
+            }
+        }
+        refreshSpeedShortcut();
+        if (drawerVisible && activeDrawerTab == DRAWER_SPEED) renderDrawerBody(false);
+    }
+
+    private void rebuildForSpeed() {
+        if (player == null) return;
+        pendingStartPositionMs = Math.max(0L, player.getCurrentPosition());
+        startExoPlayerWithCurrentUri();
+    }
+
+    private void ensureSpeedAudio(ExoPlayer started, Tracks tracks) {
+        if (!pcmOnlyPlayer || !tracks.containsType(C.TRACK_TYPE_AUDIO) || tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+                || started.getTrackSelectionParameters().disabledTrackTypes.contains(C.TRACK_TYPE_AUDIO)) return;
+        if (!tracks.isTypeSupported(C.TRACK_TYPE_AUDIO)) {
+            returnToNativeAudio(started);
+            return;
+        }
+        // A manual override can refer to a passthrough-only track even when an alternate track is decodable.
+        for (TrackSelectionOverride override : started.getTrackSelectionParameters().overrides.values()) {
+            if (override.getType() != C.TRACK_TYPE_AUDIO) continue;
+            LumaApp.MAIN.post(() -> {
+                if (player != started || !pcmOnlyPlayer || started.getCurrentTracks().isTypeSelected(C.TRACK_TYPE_AUDIO)
+                        || !started.getTrackSelectionParameters().overrides.containsValue(override)) return;
+                nativeAudioOverride = override;
+                started.setTrackSelectionParameters(started.getTrackSelectionParameters().buildUpon()
+                        .clearOverridesOfType(C.TRACK_TYPE_AUDIO).build());
+            });
+            break;
+        }
+    }
+
+    private void returnToNativeAudio(ExoPlayer started) {
+        LumaApp.MAIN.post(() -> {
+            if (player != started || !pcmOnlyPlayer || isFinishing() || isDestroyed()) return;
+            applyPlaybackSpeed(1f);
+            LumaTheme.toast(this, "当前音轨无法以此倍速输出声音，已恢复原速");
+        });
+    }
+
     private void startExoPlayerWithCurrentUri() {
+        boolean playWhenReady = player == null || player.getPlayWhenReady();
+        TrackSelectionParameters previousTracks = player == null ? null : player.getTrackSelectionParameters();
         releasePlayer();
         if (TextUtils.isEmpty(mediaUriString)) {
-            LumaTheme.toast(this, "无效的视频播放地址");
+            showPlaybackError("无效的视频播放地址");
             return;
         }
 
         showLoadingOverlay("正在建立 4K 高速缓冲通道…");
         Uri uri = Uri.parse(mediaUriString);
-        player = LumaPlayerFactory.create(this, uri, driveId, userAgent, parallelStream);
+        pcmOnlyPlayer = currentSpeed != 1f;
+        stretchableOutput = false;
+        player = LumaPlayerFactory.create(this, uri, driveId, userAgent, parallelStream, pcmOnlyPlayer);
+        if (previousTracks != null) {
+            TrackSelectionParameters.Builder tracks = previousTracks.buildUpon();
+            if (!pcmOnlyPlayer && nativeAudioOverride != null) {
+                tracks.setOverrideForType(nativeAudioOverride);
+                nativeAudioOverride = null;
+            }
+            player.setTrackSelectionParameters(tracks.build());
+        }
+        final ExoPlayer started = player;
+        started.addAnalyticsListener(new AnalyticsListener() {
+            @Override
+            public void onAudioTrackInitialized(EventTime time, AudioSink.AudioTrackConfig config) {
+                if (player != started) return;
+                stretchableOutput = config.encoding == C.ENCODING_PCM_16BIT && !config.offload && !config.tunneling;
+                android.util.Log.d("LumaAudio", "encoding=" + config.encoding + " offload=" + config.offload
+                        + " tunneling=" + config.tunneling + " speed=" + currentSpeed);
+                if (!stretchableOutput && !pcmOnlyPlayer && currentSpeed != 1f) {
+                    LumaApp.MAIN.post(() -> {
+                        if (player == started && !stretchableOutput && currentSpeed != 1f) rebuildForSpeed();
+                    });
+                }
+            }
+        });
+        reapplyEmbeddedChoice = activeEmbeddedChoice != null;
         player.setVideoSurfaceView(surfaceView);
         player.setPlaybackParameters(new PlaybackParameters(currentSpeed));
+        setEmbeddedTextRendererDisabled(subtitlesDisabled || activeSidecarDeck != null);
 
-        player.addListener(new Player.Listener() {
+        playerListener = new Player.Listener() {
             @Override
             public void onPlaybackStateChanged(int state) {
                 if (state == Player.STATE_BUFFERING) {
                     showLoadingOverlay("正在缓冲…");
                 } else if (state == Player.STATE_READY) {
+                    chooseSubtitlesWhenReady();
                     hideLoadingOverlay();
                     updatePlayPauseIcon();
                     extractLiveTrackSpecs();
@@ -1006,10 +1245,19 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             @Override
             public void onIsPlayingChanged(boolean isPlaying) {
                 updatePlayPauseIcon();
+                if (isPlaying && osdVisible) bumpOsdTimeout();
                 if (!isPlaying) {
+                    sampleWatchArtwork(true);
                     saveWatchProgressNow();
                 }
                 if (castMode) reportCastState();
+            }
+
+            @Override
+            public void onRenderedFirstFrame() {
+                if (started != player) return;
+                if (watchCapture == null) watchCapture = WatchArtwork.begin(PlaybackActivity.this, currentMediaIntent);
+                else watchCapture.renderedFirstFrame();
             }
 
             @Override
@@ -1025,47 +1273,65 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             @Override
             public void onCues(@NonNull androidx.media3.common.text.CueGroup cueGroup) {
                 if (activeSidecarDeck == null && !subtitlesDisabled) {
-                    embeddedSubtitleView.setCues(cueGroup.cues);
-                } else {
-                    embeddedSubtitleView.setCues(Collections.emptyList());
+                    showingPositionedSidecar = false;
+                    setEmbeddedCues(cueGroup.cues);
+                } else if (!showingPositionedSidecar) {
+                    setEmbeddedCues(Collections.emptyList());
                 }
             }
 
             @Override
             public void onTracksChanged(@NonNull Tracks tracks) {
                 extractLiveTrackSpecs();
+                ensureSpeedAudio(started, tracks);
+                if (subtitleChoiceStarted && (waitingForEmbeddedChoice || reapplyEmbeddedChoice)) {
+                    restoreEmbeddedWhenAvailable(collectEmbeddedTracks(C.TRACK_TYPE_TEXT));
+                }
+                if (drawerVisible && !rebuildingDrawer && (activeDrawerTab == DRAWER_AUDIO
+                        || (activeDrawerTab == DRAWER_SUBTITLE && subtitlePage == SubtitlePage.TRACKS))) {
+                    renderDrawerBody(false);
+                }
             }
 
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
+                if (player != null && player.getCurrentPosition() > 0) {
+                    pendingStartPositionMs = player.getCurrentPosition();
+                }
+                if (pcmOnlyPlayer) {
+                    Format failedFormat = error instanceof ExoPlaybackException ? ((ExoPlaybackException) error).rendererFormat : null;
+                    if ((failedFormat != null && androidx.media3.common.MimeTypes.isAudio(failedFormat.sampleMimeType))
+                            || error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
+                            || error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED) {
+                        returnToNativeAudio(started);
+                        return;
+                    }
+                }
                 // Automatic expired cloud CDN link recovery!
                 if (isCloudDrive() && !TextUtils.isEmpty(fileId) && !retriedExpiredUrl) {
                     retriedExpiredUrl = true;
-                    if (player != null && player.getCurrentPosition() > 0) {
-                        pendingStartPositionMs = player.getCurrentPosition();
-                    }
                     showLoadingOverlay("云盘直链已过期，正在自动重新签发高速直链…");
-                    resolveAndStartCloudEpisode(true);
+                    resolveAndStartCloudEpisode();
                     return;
                 }
-                hideLoadingOverlay();
-                LumaTheme.toast(PlaybackActivity.this,
-                        "播放出错：" + (error.getMessage() == null ? error.getErrorCodeName() : error.getMessage()));
+                showPlaybackError(playbackErrorText(error));
             }
-        });
+        };
+        player.addListener(playerListener);
 
         player.setMediaItem(MediaItem.fromUri(uri), Math.max(0L, pendingStartPositionMs));
         player.prepare();
-        player.play();
+        player.setPlayWhenReady(playWhenReady && (!activityPaused || castMode));
     }
 
-    private void resolveAndStartCloudEpisode(boolean silentToast) {
-        final int gen = mediaSessionGen.incrementAndGet();
+    private void resolveAndStartCloudEpisode() {
+        final int gen = mediaSessionGen.get();
+        final String drive = driveId, id = fileId, space = fileSpace, variant = activeVariantLabel;
         showLoadingOverlay("正在解析原画高速直链…");
         LumaApp.runIo(() -> {
             try {
                 CoreBridge.ResolvedMedia rm = CoreBridge.resolveCloudMedia(
-                        getApplicationContext(), driveId, fileId, fileSpace, activeVariantLabel);
+                        getApplicationContext(), drive, id, space, variant);
                 if (gen != mediaSessionGen.get()) return;
                 LumaApp.runMain(() -> {
                     if (gen != mediaSessionGen.get()) return;
@@ -1088,10 +1354,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             } catch (Exception e) {
                 if (gen != mediaSessionGen.get()) return;
                 LumaApp.runMain(() -> {
-                    hideLoadingOverlay();
-                    if (!silentToast) {
-                        LumaTheme.toast(this, e.getMessage() == null ? "无法解析云盘播放地址" : e.getMessage());
-                    }
+                    if (gen != mediaSessionGen.get()) return;
+                    showPlaybackError("无法取得云盘播放地址，请检查网络连接和网盘登录状态");
                 });
             }
         });
@@ -1157,6 +1421,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private void switchToEpisodeIndex(int targetIdx) {
         if (targetIdx < 0 || targetIdx >= playlistTitles.size()) return;
         saveWatchProgressNow();
+        beginMediaChange();
 
         playlistIndex = targetIdx;
         rawTitle = playlistTitles.get(targetIdx);
@@ -1166,6 +1431,9 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         fileSpace = targetIdx < playlistSpaces.size() ? playlistSpaces.get(targetIdx) : "";
         pendingStartPositionMs = 0L;
         retriedExpiredUrl = false;
+        subtitleGcid = "";
+        activeVariantLabel = "";
+        cloudVariants.clear();
         activeSidecarDeck = null;
         activeExternalSubIdx = -1;
         externalSubs.clear();
@@ -1176,38 +1444,57 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             pendingStartPositionMs = Math.max(0L, saved.optLong("position", 0L));
         }
 
-        if (targetIdx < playlistSubUris.size() && !TextUtils.isEmpty(playlistSubUris.get(targetIdx))) {
-            String sn = targetIdx < playlistSubNames.size() ? playlistSubNames.get(targetIdx) : "外挂字幕";
-            externalSubs.add(new ExternalSubOption("外挂 · " + sn, "同目录匹配", playlistSubUris.get(targetIdx), "", "", null));
-        }
-
         if (currentMediaIntent != null) {
             currentMediaIntent.putExtra("title", rawTitle);
             currentMediaIntent.putExtra("fileId", fileId);
             currentMediaIntent.putExtra("fileSpace", fileSpace);
+            currentMediaIntent.removeExtra("subtitleGcid");
+            FolderMediaHelper.applyEpisodeSubtitles(currentMediaIntent, targetIdx);
+            readExternalSubtitles(currentMediaIntent);
             currentMediaIntent.putExtra(FolderMediaHelper.EXTRA_PLAYLIST_INDEX, playlistIndex);
-            if (!TextUtils.isEmpty(mediaUriString)) {
-                currentMediaIntent.setData(Uri.parse(mediaUriString));
-            }
+            currentMediaIntent.setData(TextUtils.isEmpty(mediaUriString) ? null : Uri.parse(mediaUriString));
         }
 
-        LumaTheme.toast(this, "正在播放：" + (parsedTitle.episodeBadge.isEmpty() ? rawTitle : (parsedTitle.cleanTitle + " " + parsedTitle.episodeBadge)));
+        if (!osdVisible && !drawerVisible) {
+            String title = TextUtils.isEmpty(parsedTitle.cleanTitle) ? rawTitle : parsedTitle.cleanTitle;
+            LumaTheme.toast(this, "正在播放 " + title + (parsedTitle.episodeBadge.isEmpty() ? "" : " " + parsedTitle.episodeBadge));
+        }
         refreshHeaderMetadata();
         updateEpisodeTransportVisibility();
+        initializeSubtitleMemory();
         if (drawerVisible) renderDrawerBody(false);
 
         if (TextUtils.isEmpty(mediaUriString) && isCloudDrive() && !TextUtils.isEmpty(fileId)) {
-            resolveAndStartCloudEpisode(false);
+            resolveAndStartCloudEpisode();
         } else {
             startExoPlayerWithCurrentUri();
         }
-        if (!externalSubs.isEmpty()) {
-            activateExternalSubtitle(0, true);
-        }
+    }
+
+    private void beginMediaChange() {
+        TvNotice.dismiss(this);
+        nativeAudioOverride = null;
+        resetSubtitleSearch();
+        downloadedSubs.clear();
+        btnRetry.setVisibility(View.GONE);
+        mediaSessionGen.incrementAndGet();
+        activeEmbeddedChoice = null;
+        manualSubtitleControl = false;
+        subtitleChoiceStarted = false;
+        pendingSubtitle = null;
+        LumaApp.MAIN.removeCallbacks(commitQuickSeekTask);
+        pendingQuickSeekTargetMs = -1L;
+        quickSeekPill.setVisibility(View.GONE);
+        setEmbeddedCues(Collections.emptyList());
+        releasePlayer();
     }
 
     private void releasePlayer() {
+        if (watchCapture != null) watchCapture.cancel();
+        watchCapture = null;
         if (player != null) {
+            if (playerListener != null) player.removeListener(playerListener);
+            playerListener = null;
             try {
                 player.release();
             } catch (Exception ignored) {
@@ -1216,9 +1503,19 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         }
     }
 
+    private void sampleWatchArtwork(boolean force) {
+        if (watchCapture == null || player == null) return;
+        if ((getWindow().getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0) {
+            watchCapture.cancel();
+            return;
+        }
+        watchCapture.sample(player, surfaceView, force);
+    }
+
     private void saveWatchProgressNow() {
         if (player == null || currentMediaIntent == null) return;
         long pos = player.getCurrentPosition();
+        if (player.getPlayerError() != null && pos <= 0) pos = pendingStartPositionMs;
         long dur = player.getDuration();
         if (dur > 1000L && pos >= 0L && currentMediaIntent.getData() != null) {
             CoreBridge.historyRecord(this, currentMediaIntent, pos, dur);
@@ -1233,6 +1530,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private void renderSidecarSubtitles() {
         if (sidecarSubtitleView == null) return;
         if (subtitlesDisabled || activeSidecarDeck == null || player == null) {
+            clearPositionedSidecar();
+            lastRenderedSidecarCues = Collections.emptyList();
             if (sidecarSubtitleView.getVisibility() != View.GONE) {
                 sidecarSubtitleView.setVisibility(View.GONE);
             }
@@ -1240,12 +1539,16 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             return;
         }
 
+        boolean offsetPreview = previewInDrawer && activeDrawerTab == DRAWER_SUBTITLE && subtitlePage == SubtitlePage.TRACKS;
         long pos = player.getCurrentPosition();
         List<Cue> cues = activeSidecarDeck.cuesAt(pos, subtitleOffsetMs);
         if (cues.isEmpty()) {
-            if (drawerVisible && activeDrawerTab == DRAWER_SUBTITLE) {
+            clearPositionedSidecar();
+            lastRenderedSidecarCues = Collections.emptyList();
+            if (offsetPreview) {
                 sidecarSubtitleView.setVisibility(View.VISIBLE);
-                sidecarSubtitleView.setText("字幕实时预览  ·  当前时间点暂无对白");
+                String preview = "字幕实时预览  ·  当前时间点暂无对白";
+                if (!TextUtils.equals(sidecarSubtitleView.getText(), preview)) sidecarSubtitleView.setText(preview);
                 updateOffsetTagVisibility(true);
             } else {
                 sidecarSubtitleView.setVisibility(View.GONE);
@@ -1254,15 +1557,46 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             return;
         }
 
-        StringBuilder sb = new StringBuilder();
-        for (Cue cue : cues) {
-            if (cue.text == null) continue;
-            if (sb.length() > 0) sb.append('\n');
-            sb.append(cue.text);
+        if (!BilingualSubtitles.sameCues(lastRenderedSidecarCues, cues)) {
+            if (!previewInDrawer && BilingualSubtitles.needsCueLayout(cues)) {
+                embeddedSubtitleView.setCues(subtitleStyle.styledCues(cues));
+                showingPositionedSidecar = true;
+            } else {
+                clearPositionedSidecar();
+                sidecarSubtitleView.setText(subtitleStyle.style(BilingualSubtitles.joined(cues)));
+            }
+            lastRenderedSidecarCues = cues;
         }
-        sidecarSubtitleView.setVisibility(View.VISIBLE);
-        sidecarSubtitleView.setText(sb.toString());
-        updateOffsetTagVisibility(drawerVisible && activeDrawerTab == DRAWER_SUBTITLE);
+        sidecarSubtitleView.setVisibility(showingPositionedSidecar ? View.GONE : View.VISIBLE);
+        updateOffsetTagVisibility(offsetPreview);
+    }
+
+    private void setEmbeddedCues(List<Cue> cues) {
+        List<Cue> text = new ArrayList<>(), images = new ArrayList<>();
+        for (Cue cue : cues) {
+            if (cue.bitmap != null) images.add(cue);
+            else if (cue.text != null) text.add(cue);
+        }
+        embeddedTextCues = text;
+        bitmapSubtitleView.setVisibility(images.isEmpty() ? View.GONE : View.VISIBLE);
+        bitmapSubtitleView.setCues(images);
+        renderEmbeddedText();
+    }
+
+    private void renderEmbeddedText() {
+        if (previewInDrawer && !embeddedTextCues.isEmpty()) {
+            CharSequence text = subtitleStyle.style(BilingualSubtitles.joined(embeddedTextCues));
+            embeddedSubtitleView.setCues(Collections.singletonList(new Cue.Builder().setText(text).build()));
+        } else {
+            embeddedSubtitleView.setCues(subtitleStyle.styledCues(embeddedTextCues));
+        }
+    }
+
+    private void clearPositionedSidecar() {
+        if (showingPositionedSidecar) {
+            embeddedSubtitleView.setCues(Collections.emptyList());
+            showingPositionedSidecar = false;
+        }
     }
 
     private void updateOffsetTagVisibility(boolean show) {
@@ -1274,48 +1608,279 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         subtitlePreviewTag.setText(String.format(Locale.US, "实时预览 · 偏移 %+.1fs", subtitleOffsetMs / 1000f));
     }
 
-    private void activateExternalSubtitle(int idx, boolean quietAuto) {
-        if (idx < 0 || idx >= externalSubs.size()) return;
-        ExternalSubOption opt = externalSubs.get(idx);
-        subtitlesDisabled = false;
-        activeExternalSubIdx = idx;
-        setEmbeddedTextRendererDisabled(true);
+    private void initializeSubtitleMemory() {
+        subtitleMovieKey = SubtitleMemory.movieKey(driveId, fileId, fileSpace, mediaUriString);
+        rememberedSubtitle = subtitleMemory.read(subtitleMovieKey);
+        subtitlesDisabled = rememberedSubtitle != null && SubtitleMemory.OFF.equals(rememberedSubtitle.optString("type"));
+        waitingForEmbeddedChoice = rememberedSubtitle != null && SubtitleMemory.EMBEDDED.equals(rememberedSubtitle.optString("type"));
+        subtitleOffsetMs = 0;
+    }
 
+    private void rememberSubtitle(JSONObject choice) {
+        rememberedSubtitle = choice;
+        subtitleMemory.remember(subtitleMovieKey, choice);
+    }
+
+    private void takeSubtitleControl() {
+        manualSubtitleControl = true;
+        autoSubtitleAttempt++;
+        waitingForEmbeddedChoice = false;
+        pendingSubtitle = null;
+    }
+
+    private static String sidecarId(ExternalSubOption opt) {
+        return SubtitleMemory.digest(opt.cloudFileId.isEmpty() ? opt.localOrHttpUri : opt.cloudSpace + "\n" + opt.cloudFileId);
+    }
+
+    private JSONObject sidecarChoice(ExternalSubOption opt) {
+        if (opt.onlineChoice != null) return opt.onlineChoice;
+        JSONObject choice = SubtitleMemory.choice(SubtitleMemory.EXTERNAL, sidecarId(opt));
+        SubtitleMemory.put(choice, "label", opt.label);
+        SubtitleMemory.put(choice, "detail", opt.tag);
+        if (!opt.cloudFileId.isEmpty()) {
+            SubtitleMemory.put(choice, "id", opt.cloudFileId);
+            SubtitleMemory.put(choice, "space", opt.cloudSpace);
+        } else if (opt.localOrHttpUri.startsWith("file:") || opt.localOrHttpUri.startsWith("content:")) {
+            SubtitleMemory.put(choice, "uri", opt.localOrHttpUri);
+        }
+        return choice;
+    }
+
+    private static JSONObject embeddedChoice(EmbeddedTrackRef track) {
+        Format f = track.group.getFormat(track.trackIndex);
+        String semantic = SubtitleMemory.digest(f.language + "\n" + f.label + "\n" + f.sampleMimeType + "\n" + f.roleFlags);
+        String exact = SubtitleMemory.digest(semantic + "\n" + track.group.id + "\n" + f.id + "\n" + track.trackIndex);
+        return SubtitleMemory.put(SubtitleMemory.choice(SubtitleMemory.EMBEDDED, exact), "semantic", semantic);
+    }
+
+    private EmbeddedTrackRef findEmbedded(List<EmbeddedTrackRef> tracks, JSONObject choice) {
+        EmbeddedTrackRef match = null;
+        int count = 0;
+        for (EmbeddedTrackRef track : tracks) {
+            JSONObject candidate = embeddedChoice(track);
+            if (candidate.optString("ref").equals(choice.optString("ref"))) return track;
+            if (candidate.optString("semantic").equals(choice.optString("semantic"))) {
+                match = track;
+                count++;
+            }
+        }
+        return count == 1 ? match : null;
+    }
+
+    private void selectEmbedded(EmbeddedTrackRef track, boolean manual) {
+        if (player == null) return;
+        if (manual) takeSubtitleControl();
+        pendingSubtitle = null;
+        activeSidecarDeck = null;
+        activeExternalSubIdx = -1;
+        subtitlesDisabled = false;
+        activeEmbeddedChoice = embeddedChoice(track);
+        if (manual) rememberSubtitle(activeEmbeddedChoice);
+        player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(new TrackSelectionOverride(track.group, track.trackIndex)).build());
+    }
+
+    private boolean restoreEmbeddedWhenAvailable(List<EmbeddedTrackRef> tracks) {
+        JSONObject choice = waitingForEmbeddedChoice ? rememberedSubtitle : (reapplyEmbeddedChoice ? activeEmbeddedChoice : null);
+        if (choice == null || subtitlesDisabled) return false;
+        EmbeddedTrackRef track = findEmbedded(tracks, choice);
+        if (track == null) return false;
+        waitingForEmbeddedChoice = false;
+        reapplyEmbeddedChoice = false;
+        autoSubtitleAttempt++;
+        selectEmbedded(track, false);
+        return true;
+    }
+
+    private void chooseSubtitlesWhenReady() {
+        if (subtitlesDisabled) return;
+        if (restoreEmbeddedWhenAvailable(collectEmbeddedTracks(C.TRACK_TYPE_TEXT))) {
+            subtitleChoiceStarted = true;
+            return;
+        }
+        if (subtitleChoiceStarted || manualSubtitleControl) return;
+        subtitleChoiceStarted = true;
+        JSONObject choice = rememberedSubtitle;
+        if (choice != null) {
+            String type = choice.optString("type");
+            if (SubtitleMemory.ONLINE.equals(type) || SubtitleMemory.EXTERNAL.equals(type)) {
+                ExternalSubOption opt = restoreSidecar(choice);
+                if (opt != null) {
+                    activateExternalSubtitle(externalSubs.indexOf(opt), true, () -> chooseDefaultSubtitles(choice, opt));
+                    return;
+                }
+            }
+        }
+        chooseDefaultSubtitles(choice, null);
+    }
+
+    private ExternalSubOption restoreSidecar(JSONObject choice) {
+        boolean online = SubtitleMemory.ONLINE.equals(choice.optString("type"));
+        if (!online) {
+            for (ExternalSubOption opt : externalSubs) {
+                if (sidecarId(opt).equals(choice.optString("ref"))) return opt;
+            }
+        }
+        File cached = online ? subtitleMemory.cached(choice.optString("file")) : null;
+        String uri = cached == null ? choice.optString("uri") : Uri.fromFile(cached).toString();
+        if (uri.isEmpty() && choice.optString("id").isEmpty()) return null;
+        ExternalSubOption opt = new ExternalSubOption(choice.optString("label"), choice.optString("detail"),
+                uri, choice.optString("id"), choice.optString("space"), null);
+        if (online) opt.onlineChoice = choice;
+        externalSubs.add(0, opt);
+        return opt;
+    }
+
+    private void chooseDefaultSubtitles(JSONObject unavailable, ExternalSubOption failed) {
+        if (manualSubtitleControl || player == null || subtitlesDisabled) return;
+        if (failed != null) failed.failedAutoLoad = true;
+        final int attempt = ++autoSubtitleAttempt;
+        int bestRank = Integer.MAX_VALUE;
+        EmbeddedTrackRef preferredTrack = null;
+        for (EmbeddedTrackRef track : collectEmbeddedTracks(C.TRACK_TYPE_TEXT)) {
+            Format f = track.group.getFormat(track.trackIndex);
+            int rank = SubtitleSearch.preferenceRank(f.label, f.language, f.sampleMimeType);
+            if (rank >= 0 && rank < bestRank) { bestRank = rank; preferredTrack = track; }
+        }
+        int externalIndex = -1;
+        for (int i = 0; i < externalSubs.size(); i++) {
+            ExternalSubOption opt = externalSubs.get(i);
+            if (opt.failedAutoLoad) continue;
+            int rank = SubtitleSearch.preferenceRank(opt.label, "", "");
+            if (rank < 0) rank = Integer.MAX_VALUE - 1;
+            if (rank < bestRank || (rank == bestRank && externalIndex < 0)) { bestRank = rank; externalIndex = i; }
+        }
+        boolean repair = unavailable != null && SubtitleMemory.ONLINE.equals(unavailable.optString("type"));
+        if (externalIndex >= 0) {
+            ExternalSubOption selected = externalSubs.get(externalIndex);
+            activateExternalSubtitle(externalIndex, true, () -> {
+                if (!manualSubtitleControl) chooseDefaultSubtitles(unavailable, selected);
+            });
+        } else if (preferredTrack != null) {
+            selectEmbedded(preferredTrack, false);
+        }
+        if (castMode || player.isCurrentMediaItemLive() || (bestRank == 0 && !repair)) return;
+        String query = repair ? unavailable.optString("query") : parsedTitle.subtitleQuery;
+        if (TextUtils.isEmpty(query) || "流光影片".equals(query)) return;
+        final int gen = mediaSessionGen.get(), localRank = bestRank;
+        final String wanted = repair ? unavailable.optString("ref") : "";
+        boolean manual = repair && "1".equals(unavailable.optString("manual"));
+        final String gcid = manual ? "" : subtitleGcid;
+        final long duration = manual ? 0 : Math.max(0L, player.getDuration());
+        LumaApp.runIo(() -> {
+            try {
+                if (gen != mediaSessionGen.get() || attempt != autoSubtitleAttempt) return;
+                List<SubtitleSearch.Hit> hits = SubtitleSearch.search(query, gcid, duration);
+                for (SubtitleSearch.Hit hit : SubtitleSearch.automaticCandidates(hits, wanted, localRank)) {
+                    if (gen != mediaSessionGen.get() || attempt != autoSubtitleAttempt) return;
+                    ExternalSubOption opt;
+                    try {
+                        String detail = hit.languageLabel + "  ·  " + hit.format;
+                        opt = loadOnlineOption(hit, query, manual, detail);
+                    } catch (IOException unreadable) {
+                        continue;
+                    }
+                    boolean persist = wanted.equals(hit.stableId()) || unavailable == null;
+                    LumaApp.runMain(() -> {
+                        if (gen != mediaSessionGen.get() || attempt != autoSubtitleAttempt
+                                || manualSubtitleControl || isFinishing() || isDestroyed()) return;
+                        externalSubs.add(0, opt);
+                        applyLoadedSubtitle(opt, true);
+                        if (persist) rememberSubtitle(opt.onlineChoice);
+                    });
+                    return;
+                }
+            } catch (IOException ignored) {
+                // Keep the current local/embedded track when the service or chosen file is unavailable.
+            }
+        });
+    }
+
+    private ExternalSubOption loadOnlineOption(SubtitleSearch.Hit hit, String query, boolean manual, String detail) throws IOException {
+        String uri = SubtitleSearch.download(getApplicationContext(), hit);
+        CoreBridge.SubtitleDeck deck;
+        try {
+            deck = CoreBridge.loadLocalOrContentSubtitle(getApplicationContext(), uri, hit.name);
+        } catch (IllegalArgumentException | IndexOutOfBoundsException invalid) {
+            throw new IOException("所选字幕的时间轴或格式无效", invalid);
+        }
+        if (deck.isEmpty()) throw new IOException("所选字幕没有可显示的对白");
+        JSONObject choice = SubtitleMemory.choice(SubtitleMemory.ONLINE, hit.stableId());
+        File original = new File(Uri.parse(uri).getPath());
+        try {
+            File pinned = SubtitleMemory.pin(subtitleMemory.library, original);
+            SubtitleMemory.put(choice, "file", pinned.getName());
+            uri = Uri.fromFile(pinned).toString();
+        } catch (IOException ignored) {
+            // The downloaded track can still play and its stable provider ID can be resolved again.
+        }
+        ExternalSubOption opt = new ExternalSubOption("在线 · " + hit.name, detail, uri, "", "", deck);
+        SubtitleMemory.put(choice, "query", query);
+        SubtitleMemory.put(choice, "manual", manual ? "1" : "0");
+        SubtitleMemory.put(choice, "label", opt.label);
+        opt.onlineChoice = SubtitleMemory.put(choice, "detail", detail);
+        return opt;
+    }
+
+    private void activateExternalSubtitle(int idx, boolean quietAuto) {
+        activateExternalSubtitle(idx, quietAuto, null);
+    }
+
+    private void activateExternalSubtitle(int idx, boolean quietAuto, Runnable onFailure) {
+        if (idx < 0 || idx >= externalSubs.size()) return;
+        if (!quietAuto) takeSubtitleControl();
+        ExternalSubOption opt = externalSubs.get(idx);
+        pendingSubtitle = opt;
         if (opt.loadedDeck != null) {
-            activeSidecarDeck = opt.loadedDeck;
-            if (!quietAuto) LumaTheme.toast(this, "已切换字幕：" + opt.label);
-            if (drawerVisible) renderDrawerBody(false);
+            applyLoadedSubtitle(opt, quietAuto);
             return;
         }
 
         final int gen = mediaSessionGen.get();
+        final String drive = driveId;
         LumaApp.runIo(() -> {
             try {
                 CoreBridge.SubtitleDeck deck;
                 if (!opt.cloudFileId.isEmpty()) {
                     deck = CoreBridge.loadCloudSidecarSubtitle(
-                            getApplicationContext(), driveId, opt.cloudFileId, opt.cloudSpace, opt.label);
+                            getApplicationContext(), drive, opt.cloudFileId, opt.cloudSpace, opt.label);
                 } else {
                     deck = CoreBridge.loadLocalOrContentSubtitle(
                             getApplicationContext(), opt.localOrHttpUri, opt.label);
                 }
+                if (deck.isEmpty()) throw new java.io.IOException("字幕文件中没有可显示的对白");
                 if (gen != mediaSessionGen.get()) return;
                 LumaApp.runMain(() -> {
                     if (gen != mediaSessionGen.get()) return;
+                    if (isFinishing() || isDestroyed()) return;
                     opt.loadedDeck = deck;
-                    if (activeExternalSubIdx == idx) {
-                        activeSidecarDeck = deck;
-                        LumaTheme.toast(this, (quietAuto ? "已自动挂载外挂字幕：" : "已加载字幕：") + opt.label);
-                        if (drawerVisible) renderDrawerBody(false);
-                    }
+                    if (pendingSubtitle == opt) applyLoadedSubtitle(opt, quietAuto);
                 });
             } catch (Exception e) {
-                if (!quietAuto) {
-                    LumaApp.runMain(() -> LumaTheme.toast(
-                            this, e.getMessage() == null ? "加载外挂字幕失败" : e.getMessage()));
-                }
+                LumaApp.runMain(() -> {
+                    if (gen != mediaSessionGen.get() || pendingSubtitle != opt) return;
+                    pendingSubtitle = null;
+                    if (onFailure != null) onFailure.run();
+                    if (!quietAuto) LumaTheme.toast(this, e.getMessage() == null ? "加载外挂字幕失败" : e.getMessage());
+                });
             }
         });
+    }
+
+    private void applyLoadedSubtitle(ExternalSubOption opt, boolean quietAuto) {
+        pendingSubtitle = null;
+        activeExternalSubIdx = externalSubs.indexOf(opt);
+        activeSidecarDeck = opt.loadedDeck;
+        activeEmbeddedChoice = null;
+        if (opt.onlineChoice != null) downloadedSubs.put(opt.onlineChoice.optString("ref"), opt);
+        subtitlesDisabled = false;
+        if (!quietAuto) rememberSubtitle(sidecarChoice(opt));
+        setEmbeddedTextRendererDisabled(true);
+        if (!quietAuto && !drawerVisible) LumaTheme.toast(this, "已加载字幕：" + opt.label);
+        if (drawerVisible && activeDrawerTab == DRAWER_SUBTITLE && subtitlePage == SubtitlePage.TRACKS) {
+            renderDrawerBody(false);
+        }
     }
 
     private void setEmbeddedTextRendererDisabled(boolean disabled) {
@@ -1325,99 +1890,296 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                         .buildUpon()
                         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, disabled)
                         .build());
-        if (disabled) embeddedSubtitleView.setCues(Collections.emptyList());
+        if (disabled) {
+            setEmbeddedCues(Collections.emptyList());
+            showingPositionedSidecar = false;
+            lastRenderedSidecarCues = Collections.emptyList();
+        }
     }
 
     private void applySubtitleStylePrefs() {
+        subtitleStyle = BilingualSubtitles.fromPrefs(this, theme.kind);
+        sidecarSubtitleView.setTextColor(subtitleStyle.primaryColor);
+        embeddedSubtitleView.setStyle(new CaptionStyleCompat(subtitleStyle.primaryColor, Color.TRANSPARENT,
+                Color.TRANSPARENT, CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW, 0xF0181818, LumaTheme.TYPE_REGULAR));
         int szIdx = CinemaPrefs.subtitleScaleIndex(this);
         float[] pxSizes = {32f, 40f, 48f, 58f};
-        float[] fracSizes = {0.042f, 0.053f, 0.064f, 0.076f};
-        LumaTheme.applyTextPx(sidecarSubtitleView, this, pxSizes[szIdx]);
-        embeddedSubtitleView.setFractionalTextSize(fracSizes[szIdx]);
+        float size = pxSizes[szIdx] * (previewInDrawer ? 0.86f : 1f);
+        LumaTheme.applyTextPx(sidecarSubtitleView, this, size);
+        embeddedSubtitleView.setFixedTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, LumaTheme.pxf(this, size));
 
-        int posIdx = CinemaPrefs.subtitlePositionIndex(this);
+        updateSubtitleInsets();
+        lastRenderedSidecarCues = Collections.emptyList();
+        if (activeSidecarDeck == null && !subtitlesDisabled) renderEmbeddedText();
+        renderSidecarSubtitles();
+    }
+
+    private void updateSubtitleInsets() {
+        int position = CinemaPrefs.subtitlePositionIndex(this);
         int[] bottomMargins = {74, 150, 820};
         float[] bottomFractions = {0.07f, 0.14f, 0.76f};
-        View parent = (View) sidecarSubtitleView.getParent();
-        if (parent != null && parent.getLayoutParams() instanceof FrameLayout.LayoutParams) {
-            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) parent.getLayoutParams();
-            lp.bottomMargin = LumaTheme.px(this, bottomMargins[posIdx]);
-            parent.setLayoutParams(lp);
+        int dockInset = 0;
+        int height = osdLayer == null ? 0 : osdLayer.getHeight();
+        if (!previewInDrawer && osdVisible && osdDock != null && osdDock.getHeight() > 0) {
+            dockInset = Math.max(0, height - osdDock.getTop() + LumaTheme.px(this, 14));
         }
-        embeddedSubtitleView.setBottomPaddingFraction(bottomFractions[posIdx]);
+        FrameLayout.LayoutParams text = (FrameLayout.LayoutParams) sidecarStack.getLayoutParams();
+        int bottom = Math.max(dockInset, LumaTheme.px(this, previewInDrawer ? 100 : bottomMargins[position]));
+        if (text.bottomMargin != bottom) {
+            text.bottomMargin = bottom;
+            sidecarStack.setLayoutParams(text);
+        }
+        FrameLayout.LayoutParams cues = (FrameLayout.LayoutParams) embeddedSubtitleView.getLayoutParams();
+        if (cues.bottomMargin != dockInset) {
+            cues.bottomMargin = dockInset;
+            embeddedSubtitleView.setLayoutParams(cues);
+        }
+        float fraction = previewInDrawer ? 0.10f : bottomFractions[position];
+        if (dockInset > 0 && height > dockInset) {
+            fraction = Math.max(0, (height * fraction - dockInset) / (height - dockInset));
+        }
+        embeddedSubtitleView.setBottomPaddingFraction(fraction);
     }
 
-    private void launchOnlineSubtitleSearch(String queryTitle) {
-        String query = TextUtils.isEmpty(queryTitle) ? parsedTitle.subtitleQuery : queryTitle.trim();
-        if (TextUtils.isEmpty(query)) query = rawTitle;
-        final String finalQuery = query;
-        final long durMs = player != null ? Math.max(0L, player.getDuration()) : 0L;
-        final String gcid = subtitleGcid;
+    private void updateSubtitlePreviewLayout() {
+        boolean preview = drawerVisible;
+        FrameLayout destination = preview ? drawerSubtitleArea : (osdVisible ? osdSubtitleArea : playerRoot);
+        if (destination == null || embeddedSubtitleView == null || embeddedSubtitleView.getParent() == destination) return;
+        previewInDrawer = preview;
+        int index = destination == playerRoot ? playerRoot.indexOfChild(bitmapSubtitleView) + 1 : 0;
+        ((ViewGroup) embeddedSubtitleView.getParent()).removeView(embeddedSubtitleView);
+        ((ViewGroup) sidecarStack.getParent()).removeView(sidecarStack);
+        destination.addView(embeddedSubtitleView, index, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        destination.addView(sidecarStack, index + 1, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+        int inset = LumaTheme.px(this, preview ? 42 : 160);
+        sidecarStack.setPadding(inset, 0, inset, 0);
+        applySubtitleStylePrefs();
+    }
 
-        LumaTheme.toast(this, "正在迅雷字幕库检索：" + finalQuery);
+    private void resetSubtitleSearch() {
+        subtitleRequest++;
+        subtitlePage = SubtitlePage.TRACKS;
+        subtitleQuery = "";
+        subtitleError = "";
+        subtitleHits = Collections.emptyList();
+        subtitleLanguages.clear();
+        subtitleLanguage = "";
+        selectedHit = 0;
+    }
+
+    private void leaveSubtitlePage() {
+        subtitleRequest++;
+        if (subtitlePage == SubtitlePage.DOWNLOADING || subtitlePage == SubtitlePage.DOWNLOAD_ERROR
+                || subtitlePage == SubtitlePage.LANGUAGES) {
+            subtitlePage = SubtitlePage.RESULTS;
+        } else {
+            subtitlePage = SubtitlePage.TRACKS;
+        }
+    }
+
+    private boolean subtitleRequestIsCurrent(int request) {
+        return request == subtitleRequest && drawerVisible && activeDrawerTab == DRAWER_SUBTITLE
+                && !activityPaused && !isFinishing() && !isDestroyed();
+    }
+
+    private void editSubtitleQuery() {
+        final int request = subtitleRequest;
+        TvDialogs.showSubtitleQuery(this, subtitleQuery, (input, ignored) -> {
+            if (subtitleRequestIsCurrent(request) && input != null && !input.trim().isEmpty()) {
+                launchOnlineSubtitleSearch(input.trim(), true);
+            }
+        });
+    }
+
+    private void launchOnlineSubtitleSearch(String query, boolean manual) {
+        takeSubtitleControl();
+        final int request = ++subtitleRequest;
+        subtitleQuery = query;
+        manualSubtitleQuery = manual;
+        subtitlePage = SubtitlePage.SEARCHING;
+        subtitleHits = Collections.emptyList();
+        subtitleLanguages.clear();
+        subtitleLanguage = "";
+        selectedHit = 0;
+        final String gcid = manual ? "" : subtitleGcid;
+        final long duration = manual || player == null ? 0L : Math.max(0L, player.getDuration());
+        renderDrawerBody(true);
         LumaApp.runIo(() -> {
             try {
-                List<SubtitleSearch.Hit> hits = SubtitleSearch.search(finalQuery, gcid, durMs);
-                LumaApp.runMain(() -> showOnlineSubtitleHitsDialog(finalQuery, hits));
+                List<SubtitleSearch.Hit> hits = SubtitleSearch.search(query, gcid, duration);
+                LumaApp.runMain(() -> {
+                    if (!subtitleRequestIsCurrent(request)) return;
+                    subtitleHits = hits;
+                    subtitleLanguages.putAll(SubtitleSearch.groupByLanguage(hits));
+                    subtitlePage = SubtitlePage.RESULTS;
+                    renderDrawerBody(true);
+                });
             } catch (Exception e) {
-                LumaApp.runMain(() -> LumaTheme.toast(
-                        this, e.getMessage() == null ? "在线字幕搜索失败" : e.getMessage()));
+                showSubtitleFailure(request, SubtitlePage.SEARCH_ERROR, e);
             }
         });
     }
 
-    private void showOnlineSubtitleHitsDialog(String usedQuery, List<SubtitleSearch.Hit> hits) {
-        List<String> labels = new ArrayList<>();
-        labels.add("✎ 输入自定义片名重新搜索…");
-        for (SubtitleSearch.Hit h : hits) {
-            String lang = TextUtils.isEmpty(h.language) ? "字幕" : h.language;
-            labels.add("[" + lang + "]  " + h.name);
+    private void downloadSubtitle(int index) {
+        takeSubtitleControl();
+        selectedHit = index;
+        SubtitleSearch.Hit hit = subtitleHits.get(index);
+        ExternalSubOption existing = downloadedSubs.get(hit.stableId());
+        if (existing != null) {
+            selectOnlineSubtitle(existing);
+            return;
         }
-        String heading = hits.isEmpty()
-                ? ("未找到「" + usedQuery + "」的匹配字幕")
-                : ("找到 " + hits.size() + " 条在线字幕 · 选择后即刻零重载挂载");
-
-        TvDialogs.showOptions(this, "XUNLEI SUBTITLE ORACLE · 在线字幕库", heading, labels, hits.isEmpty() ? 0 : 1, idx -> {
-            if (idx == 0) {
-                TvDialogs.showDualInput(
-                        this,
-                        "CUSTOM SEARCH · 自定义搜索",
-                        "输入片名搜索在线字幕",
-                        "片名（例如：雾港 S01E04 或 Dune 2024）",
-                        usedQuery,
-                        null,
-                        null,
-                        false,
-                        "开始搜索",
-                        (q, unused) -> {
-                            if (!TextUtils.isEmpty(q)) launchOnlineSubtitleSearch(q);
-                        });
-                return;
+        final int request = ++subtitleRequest;
+        final String query = subtitleQuery;
+        final String detail = (index + 1) + " / " + subtitleHits.size() + "  ·  " + hit.languageLabel + "  ·  " + hit.format;
+        final boolean manualQuery = manualSubtitleQuery;
+        subtitlePage = SubtitlePage.DOWNLOADING;
+        renderDrawerBody(true);
+        LumaApp.runIo(() -> {
+            try {
+                ExternalSubOption opt = loadOnlineOption(hit, query, manualQuery, detail);
+                LumaApp.runMain(() -> {
+                    if (!subtitleRequestIsCurrent(request)) return;
+                    externalSubs.add(0, opt);
+                    selectOnlineSubtitle(opt);
+                });
+            } catch (Exception e) {
+                showSubtitleFailure(request, SubtitlePage.DOWNLOAD_ERROR, e);
             }
-            SubtitleSearch.Hit chosen = hits.get(idx - 1);
-            LumaTheme.toast(this, "正在下载并转码字幕：" + chosen.name);
-            LumaApp.runIo(() -> {
-                try {
-                    String localFileUri = SubtitleSearch.download(getApplicationContext(), chosen);
-                    CoreBridge.SubtitleDeck deck = CoreBridge.loadLocalOrContentSubtitle(
-                            getApplicationContext(), localFileUri, chosen.name);
-                    LumaApp.runMain(() -> {
-                        ExternalSubOption added = new ExternalSubOption(
-                                "在线 · " + chosen.name,
-                                TextUtils.isEmpty(chosen.language) ? "迅雷字幕" : chosen.language,
-                                localFileUri,
-                                "",
-                                "",
-                                deck);
-                        externalSubs.add(0, added);
-                        activateExternalSubtitle(0, false);
-                    });
-                } catch (Exception e) {
-                    LumaApp.runMain(() -> LumaTheme.toast(
-                            this, e.getMessage() == null ? "下载字幕失败" : e.getMessage()));
-                }
-            });
         });
+    }
+
+    private void showSubtitleFailure(int request, SubtitlePage page, Exception error) {
+        LumaApp.runMain(() -> {
+            if (!subtitleRequestIsCurrent(request)) return;
+            subtitlePage = page;
+            subtitleError = TextUtils.isEmpty(error.getMessage()) ? "请检查网络连接后重试。" : error.getMessage();
+            renderDrawerBody(true);
+        });
+    }
+
+    private void selectOnlineSubtitle(ExternalSubOption opt) {
+        subtitlePage = SubtitlePage.TRACKS;
+        subtitleRequest++;
+        applyLoadedSubtitle(opt, false);
+        View activeRow = drawerBodyHost.findViewWithTag(opt);
+        if (activeRow != null) activeRow.requestFocus();
+    }
+
+    private TvFocusFrame addSubtitleAction(String label, String detail, Runnable action) {
+        TvFocusFrame row = createDrawerOptionRow(label, detail, false, action);
+        drawerBodyHost.addView(row);
+        return row;
+    }
+
+    private void returnFromSubtitlePage() {
+        boolean fromLanguages = subtitlePage == SubtitlePage.LANGUAGES;
+        leaveSubtitlePage();
+        renderDrawerBody(true);
+        if (fromLanguages) {
+            resultFilter.requestFocus();
+            final int restoreY = scrollBeforeLanguagePicker;
+            drawerScroll.post(() -> {
+                if (resultFilter.isFocused() && subtitlePage == SubtitlePage.RESULTS) drawerScroll.scrollTo(0, restoreY);
+            });
+        }
+    }
+
+    private TvFocusFrame addLanguageChoice(String language, int count) {
+        boolean selected = language.equals(subtitleLanguage);
+        TvFocusFrame choice = createDrawerOptionRow(language.isEmpty() ? "全部语言" : language,
+                count + " 条", selected, () -> {
+                    subtitleLanguage = language;
+                    selectedHit = language.isEmpty() ? 0 : subtitleLanguages.get(language).get(0);
+                    subtitlePage = SubtitlePage.RESULTS;
+                    renderDrawerBody(true);
+                });
+        drawerBodyHost.addView(choice);
+        return choice;
+    }
+
+    private void showSubtitleFilename(SubtitleSearch.Hit hit) {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(hit.languageLabel + " · " + hit.format)
+                .setMessage(hit.name)
+                .setPositiveButton("返回", null)
+                .show();
+    }
+
+    private View buildOnlineSubtitlePage() {
+        if (subtitlePage != SubtitlePage.RESULTS || subtitleHits.isEmpty()) {
+            addDrawerSectionLabel("在线字幕  ·  " + subtitleQuery);
+        }
+        switch (subtitlePage) {
+            case LANGUAGES:
+                addDrawerSectionLabel("筛选语言");
+                TvFocusFrame current = addLanguageChoice("", subtitleHits.size());
+                for (Map.Entry<String, List<Integer>> group : subtitleLanguages.entrySet()) {
+                    TvFocusFrame choice = addLanguageChoice(group.getKey(), group.getValue().size());
+                    if (group.getKey().equals(subtitleLanguage)) current = choice;
+                }
+                return current;
+            case SEARCHING:
+                addDrawerInfoNote("正在搜索字幕…");
+                return addSubtitleAction("取消搜索", "", this::returnFromSubtitlePage);
+            case SEARCH_ERROR:
+                addDrawerInfoNote("搜索失败：" + subtitleError);
+                TvFocusFrame retry = addSubtitleAction("重试搜索", "",
+                        () -> launchOnlineSubtitleSearch(subtitleQuery, manualSubtitleQuery));
+                addSubtitleAction("修改搜索片名", "", this::editSubtitleQuery);
+                return retry;
+            case DOWNLOADING:
+            case DOWNLOAD_ERROR:
+                addDrawerInfoNote(subtitleHits.get(selectedHit).name);
+                if (subtitlePage == SubtitlePage.DOWNLOADING) {
+                    addDrawerInfoNote("正在下载字幕…");
+                    return addSubtitleAction("返回搜索结果", "", this::returnFromSubtitlePage);
+                }
+                addDrawerInfoNote("下载失败：" + subtitleError);
+                TvFocusFrame retryDownload = addSubtitleAction("重试下载", "", () -> downloadSubtitle(selectedHit));
+                addSubtitleAction("返回搜索结果", "", this::returnFromSubtitlePage);
+                return retryDownload;
+            default:
+                if (subtitleHits.isEmpty()) {
+                    addDrawerInfoNote("没有找到匹配字幕");
+                    TvFocusFrame edit = addSubtitleAction("修改搜索片名", "", this::editSubtitleQuery);
+                    addSubtitleAction("重新搜索", "", () -> launchOnlineSubtitleSearch(subtitleQuery, manualSubtitleQuery));
+                    return edit;
+                }
+                List<Integer> filtered = subtitleLanguages.get(subtitleLanguage);
+                int count = filtered == null ? subtitleHits.size() : filtered.size();
+                boolean canFilter = subtitleHits.size() >= 8 && subtitleLanguages.size() >= 2;
+                resultQueryLabel.setText(subtitleQuery);
+                String language = subtitleLanguage.isEmpty() ? "全部" : subtitleLanguage;
+                resultCountLabel.setText(language + "　" + count + " / " + subtitleHits.size() + " 条");
+                resultFilter.setVisibility(canFilter ? View.VISIBLE : View.GONE);
+                resultKeyHint.setText((canFilter ? "← 筛选" : "← 改词") + "　→ 全名　↓ 结果");
+                TvFocusFrame focus = resultEdit;
+                for (int i = 0; i < count; i++) {
+                    final int index = filtered == null ? i : filtered.get(i);
+                    SubtitleSearch.Hit hit = subtitleHits.get(index);
+                    ExternalSubOption downloaded = downloadedSubs.get(hit.stableId());
+                    boolean active = downloaded != null && activeSidecarDeck == downloaded.loadedDeck && !subtitlesDisabled;
+                    String ordinal = (i + 1) + " / " + count;
+                    if (downloaded != null) ordinal += active ? "\n使用中" : "\n已下载";
+                    TvFocusFrame row = createDrawerOptionRow(hit.languageLabel + " · " + hit.format,
+                            hit.name, active, true, ordinal, () -> downloadSubtitle(index));
+                    row.setOnKeyListener((view, keyCode, event) -> {
+                        if (keyCode != KeyEvent.KEYCODE_DPAD_RIGHT) return false;
+                        if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) showSubtitleFilename(hit);
+                        return true;
+                    });
+                    row.setTag(hit);
+                    row.setFocusObserver((view, hasFocus) -> {
+                        if (hasFocus && !rebuildingDrawer && subtitlePage == SubtitlePage.RESULTS) selectedHit = index;
+                    });
+                    drawerBodyHost.addView(row);
+                    if (index == selectedHit) focus = row;
+                }
+                return focus;
+        }
     }
 
     // =========================================================================
@@ -1556,7 +2318,14 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         }
     }
 
+    @Override public FrameLayout noticeArea() {
+        if (drawerVisible) return drawerSubtitleArea;
+        return osdVisible ? osdNoticeArea : playbackNoticeArea;
+    }
+
     private void openSettingsDrawer(int tabIndex) {
+        TvNotice.dismiss(this);
+        drawerOpener = osdVisible ? getCurrentFocus() : null;
         hideOsd();
         drawerVisible = true;
         drawerLayer.setVisibility(View.VISIBLE);
@@ -1564,12 +2333,27 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     }
 
     private void closeSettingsDrawer() {
+        TvNotice.dismiss(this);
+        resetSubtitleSearch();
         drawerVisible = false;
         drawerLayer.setVisibility(View.GONE);
+        updateSubtitlePreviewLayout();
         renderSidecarSubtitles();
     }
 
+    private void returnToDrawerOpener() {
+        View opener = drawerOpener;
+        drawerOpener = null;
+        closeSettingsDrawer();
+        if (opener != null) {
+            showOsd(false);
+            opener.requestFocus();
+        }
+    }
+
     private void selectDrawerTab(int tabIdx, boolean focusFirstContentControl) {
+        if (tabIdx != activeDrawerTab) TvNotice.dismiss(this);
+        if (activeDrawerTab == DRAWER_SUBTITLE && tabIdx != DRAWER_SUBTITLE) resetSubtitleSearch();
         activeDrawerTab = tabIdx;
         for (int i = 0; i < drawerTabs.length; i++) {
             if (drawerTabs[i] != null) drawerTabs[i].setSelectedState(i == tabIdx);
@@ -1579,15 +2363,27 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
     private void renderDrawerBody(boolean focusBody) {
         if (drawerBodyHost == null) return;
+        View oldFocus = drawerBodyHost.findFocus();
+        Object previousTag = oldFocus == null ? null : oldFocus.getTag();
+        rebuildingDrawer = true;
+        updateSubtitlePreviewLayout();
+        resultToolbar.setVisibility(activeDrawerTab == DRAWER_SUBTITLE && subtitlePage == SubtitlePage.RESULTS
+                && !subtitleHits.isEmpty() ? View.VISIBLE : View.GONE);
         drawerBodyHost.removeAllViews();
 
-        String statePrefix = (player != null && player.isPlaying()) ? "▶ 播放中  ·  " : "II 已暂停  ·  ";
+        boolean searching = activeDrawerTab == DRAWER_SUBTITLE && subtitlePage != SubtitlePage.TRACKS;
+        boolean toResults = subtitlePage == SubtitlePage.LANGUAGES || subtitlePage == SubtitlePage.DOWNLOADING
+                || subtitlePage == SubtitlePage.DOWNLOAD_ERROR;
+        drawerBackHint.setText(searching ? (toResults ? "返回搜索结果" : "返回字幕轨道") : "按返回键关闭");
+        String statePrefix = player != null && player.getPlaybackState() == Player.STATE_BUFFERING
+                ? "缓冲中  ·  " : (player != null && player.isPlaying() ? "▶ 播放中  ·  " : "II 已暂停  ·  ");
         String clean = parsedTitle.cleanTitle.isEmpty() ? rawTitle : parsedTitle.cleanTitle;
         tvDrawerLeftStatus.setText(statePrefix + clean
                 + (parsedTitle.episodeBadge.isEmpty() ? "" : (" " + parsedTitle.episodeBadge)));
         if (tvMonolithCueDelta != null) {
             tvMonolithCueDelta.setText(String.format(Locale.US, "DELTA / 零重载偏移   %+06.3f s", subtitleOffsetMs / 1000.0));
-            tvMonolithCueDelta.setVisibility(activeDrawerTab == DRAWER_SUBTITLE ? View.VISIBLE : View.GONE);
+            tvMonolithCueDelta.setVisibility(activeDrawerTab == DRAWER_SUBTITLE && !searching && activeSidecarDeck != null
+                    ? View.VISIBLE : View.GONE);
         }
 
         View focusTarget = null;
@@ -1612,64 +2408,71 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 break;
         }
 
-        if (focusBody) {
-            final View target = focusTarget != null ? focusTarget : drawerTabs[activeDrawerTab];
-            if (target != null) target.post(target::requestFocus);
+        if (focusBody || previousTag != null) {
+            View target = focusBody ? null : drawerBodyHost.findViewWithTag(previousTag);
+            if (target == null) target = focusTarget != null ? focusTarget : drawerTabs[activeDrawerTab];
+            if (target != null && !target.requestFocus()) {
+                View deferred = target;
+                deferred.post(() -> {
+                    if (drawerVisible && deferred.isShown() && deferred.isAttachedToWindow()) deferred.requestFocus();
+                });
+            }
         }
+        rebuildingDrawer = false;
     }
 
     private View buildDrawerSubtitles() {
-        addDrawerSectionLabel("SUBTITLE TRACKS · 字幕轨道");
+        if (subtitlePage != SubtitlePage.TRACKS) return buildOnlineSubtitlePage();
+        TvFocusFrame searchRow = addSubtitleAction("在线搜索字幕", "迅雷字幕库", () -> {
+            if (!subtitleHits.isEmpty()) {
+                subtitlePage = SubtitlePage.RESULTS;
+                renderDrawerBody(true);
+            } else {
+                String query = TextUtils.isEmpty(parsedTitle.subtitleQuery) ? rawTitle : parsedTitle.subtitleQuery;
+                launchOnlineSubtitleSearch(query, false);
+            }
+        });
+        addSubtitleAction("自定义片名搜索", "", () -> {
+            if (TextUtils.isEmpty(subtitleQuery)) {
+                subtitleQuery = TextUtils.isEmpty(parsedTitle.subtitleQuery) ? rawTitle : parsedTitle.subtitleQuery;
+            }
+            editSubtitleQuery();
+        });
+        addDrawerSectionLabel("字幕轨道");
 
         List<EmbeddedTrackRef> embedded = collectEmbeddedTracks(C.TRACK_TYPE_TEXT);
         TvFocusFrame offRow = createDrawerOptionRow("关闭字幕", "OFF", subtitlesDisabled, () -> {
+            takeSubtitleControl();
+            activeEmbeddedChoice = null;
             subtitlesDisabled = true;
+            rememberSubtitle(SubtitleMemory.choice(SubtitleMemory.OFF, ""));
             activeSidecarDeck = null;
             activeExternalSubIdx = -1;
             setEmbeddedTextRendererDisabled(true);
             renderDrawerBody(false);
         });
         drawerBodyHost.addView(offRow);
-        View preferredFocus = subtitlesDisabled ? offRow : null;
 
         for (int i = 0; i < externalSubs.size(); i++) {
             final int sIdx = i;
             ExternalSubOption ext = externalSubs.get(i);
             boolean sel = !subtitlesDisabled && activeExternalSubIdx == i;
-            TvFocusFrame r = createDrawerOptionRow(ext.label, ext.tag, sel, () -> activateExternalSubtitle(sIdx, false));
+            TvFocusFrame r = createDrawerOptionRow(ext.label, ext.tag, sel, true, () -> activateExternalSubtitle(sIdx, false));
+            r.setTag(ext);
             drawerBodyHost.addView(r);
-            if (sel) preferredFocus = r;
         }
 
         for (EmbeddedTrackRef emb : embedded) {
             boolean sel = !subtitlesDisabled && activeSidecarDeck == null && emb.selected;
             TvFocusFrame r = createDrawerOptionRow(emb.label, emb.detail, sel, () -> {
-                if (player == null) return;
-                subtitlesDisabled = false;
-                activeSidecarDeck = null;
-                activeExternalSubIdx = -1;
-                player.setTrackSelectionParameters(
-                        player.getTrackSelectionParameters()
-                                .buildUpon()
-                                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                                .setOverrideForType(new TrackSelectionOverride(emb.group, emb.trackIndex))
-                                .build());
+                selectEmbedded(emb, true);
                 renderDrawerBody(false);
             });
             drawerBodyHost.addView(r);
-            if (sel) preferredFocus = r;
+            r.setTag(emb.group.id + "/" + emb.trackIndex);
         }
 
-        // Online Subtitle Search Entry
-        TvFocusFrame searchRow = createDrawerOptionRow(
-                "在线搜索字幕…",
-                "迅雷字幕库 ›",
-                false,
-                () -> launchOnlineSubtitleSearch(parsedTitle.subtitleQuery));
-        drawerBodyHost.addView(searchRow);
-
-        // Zero-Reload Subtitle Offset Stepper Pod (Screen 4 centerpiece!)
-        addDrawerSectionLabel("SUBTITLE OFFSET · 零重载时间偏移（实时生效）");
+        addDrawerSectionLabel("SUBTITLE OFFSET · 字幕时间偏移");
         LinearLayout offsetPod = new LinearLayout(this);
         offsetPod.setOrientation(LinearLayout.HORIZONTAL);
         offsetPod.setGravity(Gravity.CENTER_VERTICAL);
@@ -1684,20 +2487,18 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 theme.cardRadiusPx));
 
         TvFocusFrame btnMinus = createStepperPill("−0.5s", () -> adjustSubtitleOffset(-500L));
-        offsetPod.addView(btnMinus, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(this, 56)));
+        offsetPod.addView(btnMinus, offsetButtonLayout());
 
         TvFocusFrame btnMinusFine = createStepperPill("−0.1s", () -> adjustSubtitleOffset(-100L));
-        LinearLayout.LayoutParams mfLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(this, 56));
-        mfLp.leftMargin = LumaTheme.px(this, 8);
-        offsetPod.addView(btnMinusFine, mfLp);
+        offsetPod.addView(btnMinusFine, offsetButtonLayout());
 
         LinearLayout readoutCol = new LinearLayout(this);
         readoutCol.setOrientation(LinearLayout.VERTICAL);
         readoutCol.setGravity(Gravity.CENTER);
         TextView tvOffsetVal = new TextView(this);
         tvOffsetVal.setText(String.format(Locale.US, "%+.1fs", subtitleOffsetMs / 1000f));
+        tvOffsetVal.setGravity(Gravity.CENTER);
+        tvOffsetVal.setSingleLine();
         LumaTheme.applyTextPx(tvOffsetVal, this, 42);
         tvOffsetVal.setTypeface(theme.isMonolith() ? LumaTheme.TYPE_LIGHT : LumaTheme.TYPE_BOLD);
         LumaTheme.applyTabularNums(tvOffsetVal);
@@ -1709,19 +2510,16 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 ? "原始时间轴同步"
                 : (subtitleOffsetMs > 0 ? "字幕延后显示" : "字幕提前显示"));
         LumaTheme.applyTextPx(tvOffsetSub, this, 18);
+        tvOffsetSub.setGravity(Gravity.CENTER);
         tvOffsetSub.setTextColor(theme.textSecondary);
         readoutCol.addView(tvOffsetSub);
-        offsetPod.addView(readoutCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        offsetPod.addView(readoutCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.8f));
 
         TvFocusFrame btnPlusFine = createStepperPill("+0.1s", () -> adjustSubtitleOffset(100L));
-        LinearLayout.LayoutParams pfLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(this, 56));
-        pfLp.rightMargin = LumaTheme.px(this, 8);
-        offsetPod.addView(btnPlusFine, pfLp);
+        offsetPod.addView(btnPlusFine, offsetButtonLayout());
 
         TvFocusFrame btnPlus = createStepperPill("+0.5s", () -> adjustSubtitleOffset(500L));
-        offsetPod.addView(btnPlus, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(this, 56)));
+        offsetPod.addView(btnPlus, offsetButtonLayout());
 
         LinearLayout.LayoutParams podLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1737,7 +2535,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         }
 
         // Subtitle Size & Position Quick Selector Rows
-        addDrawerSectionLabel("STYLE · 字号与位置");
+        addDrawerSectionLabel("STYLE · 字号、颜色与位置");
         String[] sizes = {"小", "标准", "大", "特大"};
         int curSz = CinemaPrefs.subtitleScaleIndex(this);
         drawerBodyHost.addView(createDrawerOptionRow("字幕字号", sizes[curSz] + " · 点击切换", false, () -> {
@@ -1745,6 +2543,12 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             applySubtitleStylePrefs();
             renderDrawerBody(false);
         }));
+
+        for (CinemaPrefs.SubtitleStyle style : CinemaPrefs.SubtitleStyle.values()) {
+            TvFocusFrame row = createDrawerOptionRow(style.title, style.currentLabel(this), false, null);
+            SubtitleStyleMenu.bind(this, theme, style, drawerBodyHost, row, "", this::applySubtitleStylePrefs);
+            drawerBodyHost.addView(row);
+        }
 
         String[] positions = {"底部", "偏上", "顶部"};
         int curPos = CinemaPrefs.subtitlePositionIndex(this);
@@ -1754,7 +2558,13 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             renderDrawerBody(false);
         }));
 
-        return preferredFocus != null ? preferredFocus : btnPlus;
+        return searchRow;
+    }
+
+    private LinearLayout.LayoutParams offsetButtonLayout() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LumaTheme.px(this, 56), 1);
+        lp.leftMargin = lp.rightMargin = LumaTheme.px(this, 4);
+        return lp;
     }
 
     private void adjustSubtitleOffset(long deltaMs) {
@@ -1765,6 +2575,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
     private TvFocusFrame createStepperPill(String text, Runnable onClick) {
         TvFocusFrame btn = new TvFocusFrame(this, theme, TvFocusFrame.Style.BUTTON, theme.buttonRadiusPx);
+        btn.setTag(text);
         btn.setSurfaceColors(0x22FFFFFF, theme.surfaceBorder);
         TextView tv = new TextView(this);
         tv.setText(text);
@@ -1791,6 +2602,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         for (EmbeddedTrackRef a : audios) {
             TvFocusFrame r = createDrawerOptionRow(a.label, a.detail, a.selected, () -> {
                 if (player == null) return;
+                nativeAudioOverride = null;
                 player.setTrackSelectionParameters(
                         player.getTrackSelectionParameters()
                                 .buildUpon()
@@ -1840,16 +2652,13 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         }
 
         addDrawerSectionLabel("ACCELERATION · 多连接并行预读");
-        TvFocusFrame parRow = createDrawerOptionRow(
-                "6 线程 HTTP Range 并行直链预读",
-                parallelStream ? "已开启 · 32MB 环形缓存" : "单连接标准模式",
-                parallelStream,
-                () -> {
-                    parallelStream = !parallelStream;
-                    CinemaPrefs.setParallelEnabled(this, parallelStream);
+        TvFocusFrame parRow = TvPreferenceRow.toggle(this, theme, "多连接并行预读",
+                "支持 HTTP Range 的视频使用 6 线程预读和 32 MB 缓存", parallelStream,
+                (button, checked) -> {
+                    parallelStream = checked;
+                    CinemaPrefs.setParallelEnabled(this, checked);
                     if (player != null) pendingStartPositionMs = player.getCurrentPosition();
                     startExoPlayerWithCurrentUri();
-                    renderDrawerBody(false);
                 });
         drawerBodyHost.addView(parRow);
         return focus;
@@ -1861,15 +2670,15 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         View focus = null;
         for (float sp : speeds) {
             boolean sel = Math.abs(currentSpeed - sp) < 0.02f;
-            String label = String.format(Locale.US, "%.2f×", sp).replace("0×", "×").replace(".×", ".0×");
+            String label = speedLabel(sp);
             TvFocusFrame r = createDrawerOptionRow(
                     label + (Math.abs(sp - 1.0f) < 0.01f ? "  （标准原速）" : ""),
                     sel ? "当前" : "",
                     sel,
                     () -> {
-                        currentSpeed = sp;
-                        if (player != null) player.setPlaybackParameters(new PlaybackParameters(sp));
-                        renderDrawerBody(false);
+                        boolean fromShortcut = drawerOpener == btnSpeedShortcut;
+                        applyPlaybackSpeed(sp);
+                        if (fromShortcut) returnToDrawerOpener();
                     });
             drawerBodyHost.addView(r);
             if (sel) focus = r;
@@ -1922,14 +2731,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
         addDrawerSectionLabel("PREFERENCES · 连续播放与媒体诊断");
         boolean autoNext = CinemaPrefs.autoPlayNext(this);
-        TvFocusFrame autoRow = createDrawerOptionRow(
-                "剧集自动连播下一集",
-                autoNext ? "开启" : "关闭",
-                autoNext,
-                () -> {
-                    CinemaPrefs.setAutoPlayNext(this, !autoNext);
-                    renderDrawerBody(false);
-                });
+        TvFocusFrame autoRow = TvPreferenceRow.toggle(this, theme, "自动连播下一集",
+                "本集结束后继续播放", autoNext, (button, checked) -> CinemaPrefs.setAutoPlayNext(this, checked));
         drawerBodyHost.addView(autoRow);
         if (focus == null) focus = autoRow;
 
@@ -1970,8 +2773,18 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     }
 
     private TvFocusFrame createDrawerOptionRow(String title, String tag, boolean selected, Runnable onClick) {
+        return createDrawerOptionRow(title, tag, selected, false, onClick);
+    }
+
+    private TvFocusFrame createDrawerOptionRow(String title, String tag, boolean selected, boolean stacked, Runnable onClick) {
+        return createDrawerOptionRow(title, tag, selected, stacked, "", onClick);
+    }
+
+    private TvFocusFrame createDrawerOptionRow(String title, String tag, boolean selected, boolean stacked,
+            String trailing, Runnable onClick) {
         TvFocusFrame row = new TvFocusFrame(this, theme, TvFocusFrame.Style.ROW,
                 theme.isAurora() ? 20 : theme.cardRadiusPx);
+        row.setTag(title);
         row.setSelectedState(selected);
         row.setSurfaceColors(theme.surface, theme.surfaceBorder);
 
@@ -1991,27 +2804,50 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             inner.addView(iv, ilp);
         }
 
+        LinearLayout labels = inner;
+        if (stacked) {
+            labels = new LinearLayout(this);
+            labels.setOrientation(LinearLayout.VERTICAL);
+            inner.addView(labels, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
         TextView tvT = new TextView(this);
         tvT.setText(title);
         LumaTheme.applyTextPx(tvT, this, 24);
         tvT.setTypeface(selected ? LumaTheme.TYPE_BOLD : LumaTheme.TYPE_MEDIUM);
-        tvT.setSingleLine(true);
-        tvT.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        tvT.setMaxLines(stacked ? 3 : 1);
+        tvT.setEllipsize(stacked ? TextUtils.TruncateAt.END : TextUtils.TruncateAt.MIDDLE);
         row.bindText(tvT, theme.textPrimary);
-        inner.addView(tvT, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        if (stacked) labels.addView(tvT);
+        else labels.addView(tvT, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         if (!TextUtils.isEmpty(tag)) {
             TextView tvTag = new TextView(this);
+            tvTag.setTag(SubtitleStyleMenu.VALUE_LABEL);
             tvTag.setText(tag);
+            if (!trailing.isEmpty()) {
+                tvTag.setMaxLines(3);
+                tvTag.setEllipsize(TextUtils.TruncateAt.END);
+            }
             LumaTheme.applyTextPx(tvTag, this, 19);
             tvTag.setTypeface(LumaTheme.TYPE_MEDIUM);
-            tvTag.setPadding(LumaTheme.px(this, 14), 0, 0, 0);
+            tvTag.setPadding(stacked ? 0 : LumaTheme.px(this, 14), stacked ? LumaTheme.px(this, 5) : 0, 0, 0);
             row.bindText(tvTag, theme.textSecondary);
-            inner.addView(tvTag);
+            labels.addView(tvTag);
+        }
+
+        if (!trailing.isEmpty()) {
+            TextView ordinal = new TextView(this);
+            ordinal.setText(trailing);
+            LumaTheme.applyTextPx(ordinal, this, 18);
+            LumaTheme.applyTabularNums(ordinal);
+            ordinal.setGravity(Gravity.END);
+            ordinal.setPadding(LumaTheme.px(this, 12), 0, 0, 0);
+            row.bindText(ordinal, theme.textSecondary);
+            inner.addView(ordinal);
         }
 
         row.addView(inner);
-        row.setOnClickListener(v -> onClick.run());
+        if (onClick != null) row.setOnClickListener(v -> onClick.run());
 
         LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -2028,6 +2864,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         if (drawerVisible) closeSettingsDrawer();
         osdVisible = true;
         osdLayer.setVisibility(View.VISIBLE);
+        updateSubtitlePreviewLayout();
         onPeriodicUiUpdate();
         if (focusPlayButton && btnPlayPause != null) {
             btnPlayPause.post(btnPlayPause::requestFocus);
@@ -2040,6 +2877,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         osdVisible = false;
         if (seekBar != null) seekBar.cancelScrub();
         if (osdLayer != null) osdLayer.setVisibility(View.GONE);
+        updateSubtitlePreviewLayout();
     }
 
     private void bumpOsdTimeout() {
@@ -2054,7 +2892,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         if (player.getPlaybackState() == Player.STATE_ENDED) {
             player.seekTo(0L);
             player.play();
-        } else if (player.isPlaying()) {
+        } else if (player.getPlayWhenReady()) {
             player.pause();
             LumaApp.MAIN.removeCallbacks(autoHideOsdTask);
         } else {
@@ -2067,14 +2905,17 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private void updatePlayPauseIcon() {
         if (ivPlayPause == null || player == null) return;
         boolean playing = player.isPlaying();
-        int iconCol = theme.isAurora() ? 0xFF0A0C18 : (btnPlayPause.isFocused() && !theme.isAurora() ? 0xFF08080A : theme.textPrimary);
-        playPauseDrawable = LumaIcons.get(playing ? LumaIcons.PAUSE : LumaIcons.PLAY, iconCol);
+        btnPlayPause.setContentDescription(playing ? "暂停" : "播放");
+        // The triangle's centroid is 11.2 in a 24-unit glyph; the pause bars are centered.
+        ivPlayPause.setTranslationX(playing ? 0f : ivPlayPause.getLayoutParams().width * (0.8f / 24f));
+        playPauseDrawable = LumaIcons.get(playing ? LumaIcons.PAUSE : LumaIcons.PLAY, theme.textPrimary);
         ivPlayPause.setImageDrawable(playPauseDrawable);
-        if (!theme.isAurora()) btnPlayPause.bindIcon(ivPlayPause, playPauseDrawable, theme.textPrimary);
+        btnPlayPause.bindIcon(ivPlayPause, playPauseDrawable, theme.textPrimary);
     }
 
     private void showLoadingOverlay(String msg) {
         if (loadingOverlay == null) return;
+        btnRetry.setVisibility(View.GONE);
         tvLoadingStatus.setText(msg);
         loadingOverlay.setVisibility(View.VISIBLE);
     }
@@ -2083,20 +2924,50 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         if (loadingOverlay != null) loadingOverlay.setVisibility(View.GONE);
     }
 
+    private static String playbackErrorText(PlaybackException error) {
+        Pattern httpCode = Pattern.compile("\\bHTTP\\s+(\\d{3})\\b");
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof HttpDataSource.InvalidResponseCodeException) {
+                return "视频服务器返回 HTTP " + ((HttpDataSource.InvalidResponseCodeException) cause).responseCode;
+            }
+            String message = cause.getMessage();
+            if (message != null) {
+                Matcher match = httpCode.matcher(message);
+                if (match.find()) return "视频服务器返回 HTTP " + match.group(1);
+            }
+        }
+        return "无法播放此视频（" + error.getErrorCodeName() + "）";
+    }
+
+    private void showPlaybackError(String message) {
+        if (drawerVisible) closeSettingsDrawer();
+        hideOsd();
+        LumaApp.MAIN.removeCallbacks(commitQuickSeekTask);
+        pendingQuickSeekTargetMs = -1L;
+        quickSeekPill.setVisibility(View.GONE);
+        tvLoadingStatus.setText(message + "\n按返回键退出播放");
+        loadingOverlay.setVisibility(View.VISIBLE);
+        btnRetry.setVisibility(View.VISIBLE);
+        btnRetry.requestFocus();
+    }
+
     private void onPeriodicUiUpdate() {
         long now = System.currentTimeMillis();
         long bps = LumaPlayerFactory.currentBytesPerSecond();
 
-        if (loadingOverlay != null && loadingOverlay.getVisibility() == View.VISIBLE && bps > 0) {
+        if (loadingOverlay != null && loadingOverlay.getVisibility() == View.VISIBLE
+                && btnRetry.getVisibility() != View.VISIBLE && bps > 0) {
             tvLoadingStatus.setText("正在高速缓冲…  " + CoreBridge.formatSpeed(bps));
         }
 
         if (player == null) return;
         long pos = Math.max(0L, player.getCurrentPosition());
+        if (player.getPlaybackState() == Player.STATE_READY) pendingStartPositionMs = pos;
         long buf = Math.max(pos, player.getBufferedPosition());
         long dur = Math.max(0L, player.getDuration());
 
         // Periodic 10-second encrypted WatchHistory checkpoint
+        sampleWatchArtwork(false);
         if (player.isPlaying() && now - lastHistorySaveElapsedMs > 10_000L) {
             saveWatchProgressNow();
         }
@@ -2133,21 +3004,20 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         if (theme.isMonolith()) {
             long rem = Math.max(0L, dur - pos);
             tvTimeTotal.setText("/ " + CoreBridge.formatTime(dur) + "   剩余 " + CoreBridge.formatTime(rem));
-            tvMonolithTechVideo.setText("VIDEO   " + (liveVideoSpec.isEmpty() ? "DIRECT" : liveVideoSpec));
-            tvMonolithTechAudio.setText("AUDIO   " + (liveAudioSpec.isEmpty() ? "PCM / STEREO" : liveAudioSpec));
-            String subDesc = subtitlesDisabled ? "OFF"
-                    : (activeSidecarDeck != null
-                            ? String.format(Locale.US, "外挂 %+.1fs", subtitleOffsetMs / 1000f)
-                            : "内嵌轨道");
-            tvMonolithTechSub.setText("SUB     " + subDesc);
-            tvMonolithTechFile.setText(String.format(Locale.US, "SPEED   %.2f× · %s",
-                    currentSpeed, isHttp ? CoreBridge.formatSpeed(bps) : "LOCAL"));
+            List<String> details = new ArrayList<>(3);
+            if (!liveVideoSpec.isEmpty()) details.add("视频  " + liveVideoSpec);
+            if (!liveAudioSpec.isEmpty()) details.add("音频  " + liveAudioSpec);
+            if (subtitlesDisabled) details.add("字幕已关闭");
+            else if (activeSidecarDeck != null) details.add(subtitleOffsetMs == 0 ? "外挂字幕"
+                    : String.format(Locale.US, "外挂字幕  %+.1fs", subtitleOffsetMs / 1000f));
+            else if (player.getCurrentTracks().isTypeSelected(C.TRACK_TYPE_TEXT)) details.add("内嵌字幕");
+            osdMediaDetails.setText(TextUtils.join("     ·     ", details));
         } else {
             tvTimeTotal.setText(" / " + CoreBridge.formatTime(dur));
         }
     }
 
-    private void triggerQuickSeekWhenHidden(int direction) {
+    private void triggerQuickSeek(int direction) {
         if (player == null) return;
         long dur = player.getDuration();
         if (dur <= 0L) return;
@@ -2169,6 +3039,16 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
+
+        if (btnRetry != null && btnRetry.isShown()
+                && event.getKeyCode() != KeyEvent.KEYCODE_MEDIA_NEXT
+                && event.getKeyCode() != KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
+            if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) finish();
+                return true;
+            }
+            return super.dispatchKeyEvent(event);
+        }
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             if (osdVisible) bumpOsdTimeout();
 
@@ -2179,12 +3059,12 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 showOsd(false);
                 return true;
             }
-            if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY && player != null && !player.isPlaying()) {
-                togglePlayPause();
+            if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY && player != null) {
+                if (!player.getPlayWhenReady() || player.getPlaybackState() == Player.STATE_ENDED) togglePlayPause();
                 return true;
             }
-            if (keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE && player != null && player.isPlaying()) {
-                togglePlayPause();
+            if (keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE && player != null) {
+                player.pause();
                 showOsd(true);
                 return true;
             }
@@ -2203,8 +3083,26 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             }
 
             if (drawerVisible) {
+                if (resultToolbar.isShown()) {
+                    View focused = getCurrentFocus();
+                    if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && focused != null && focused.getTag() instanceof SubtitleSearch.Hit) {
+                        (resultFilter.isShown() ? resultFilter : resultEdit).requestFocus();
+                        return true;
+                    }
+                    if ((focused == resultFilter || focused == resultEdit) && (keyCode == KeyEvent.KEYCODE_DPAD_DOWN
+                            || (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT && (focused == resultFilter || !resultFilter.isShown())))) {
+                        View current = drawerBodyHost.findViewWithTag(subtitleHits.get(selectedHit));
+                        if (current != null) current.requestFocus();
+                        return true;
+                    }
+                }
                 if (keyCode == KeyEvent.KEYCODE_BACK) {
-                    closeSettingsDrawer();
+                    if (event.getRepeatCount() != 0) return true;
+                    if (activeDrawerTab == DRAWER_SUBTITLE && subtitlePage != SubtitlePage.TRACKS) {
+                        returnFromSubtitlePage();
+                    } else {
+                        returnToDrawerOpener();
+                    }
                     return true;
                 }
                 return super.dispatchKeyEvent(event);
@@ -2227,11 +3125,11 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                     return true;
                 case KeyEvent.KEYCODE_DPAD_LEFT:
                 case KeyEvent.KEYCODE_MEDIA_REWIND:
-                    triggerQuickSeekWhenHidden(-1);
+                    triggerQuickSeek(-1);
                     return true;
                 case KeyEvent.KEYCODE_DPAD_RIGHT:
                 case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD:
-                    triggerQuickSeekWhenHidden(1);
+                    triggerQuickSeek(1);
                     return true;
                 case KeyEvent.KEYCODE_DPAD_UP:
                     if (playlistTitles.size() > 1) openSettingsDrawer(DRAWER_EPISODES);
@@ -2291,7 +3189,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
     @Override
     public void castPause() {
-        if (player != null && player.isPlaying()) {
+        if (player != null) {
             player.pause();
             reportCastState();
         }

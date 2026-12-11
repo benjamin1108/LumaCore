@@ -1,0 +1,9 @@
+Jellyfin AndroidX Media3 FFmpeg audio decoder
+org.jellyfin.media3:media3-ffmpeg-decoder:1.8.0+1
+
+This application includes the unmodified prebuilt decoder published by Jellyfin.
+The published package declares the GNU General Public License version 3.0.
+The license text is in jellyfin-media3-GPL-3.0.txt.
+
+Source and build scripts (tag v1.8.0+1, including the Media3 and FFmpeg submodules):
+https://github.com/jellyfin/jellyfin-androidx-media/tree/84ef4b7201a9e1edfc699c31acbc505511a4af1f

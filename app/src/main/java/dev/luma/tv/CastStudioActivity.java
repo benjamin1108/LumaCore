@@ -97,7 +97,7 @@ public final class CastStudioActivity extends Activity implements CastSession.Li
 
         top.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
-        TvFocusFrame btnBack = makeButton("返回首页", LumaIcons.BACK, false, null);
+        TvFocusFrame btnBack = makeButton("返回", LumaIcons.BACK, false, null);
         btnBack.setOnClickListener(v -> finish());
         top.addView(btnBack, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(this, 58)));
@@ -150,6 +150,8 @@ public final class CastStudioActivity extends Activity implements CastSession.Li
         tvSessionInfo = new TextView(this);
         LumaTheme.applyTextPx(tvSessionInfo, this, 24);
         tvSessionInfo.setTypeface(LumaTheme.TYPE_REGULAR);
+        tvSessionInfo.setMaxLines(2);
+        tvSessionInfo.setEllipsize(TextUtils.TruncateAt.END);
         tvSessionInfo.setTextColor(theme.textSecondary);
         tvSessionInfo.setPadding(0, LumaTheme.px(this, 24), 0, LumaTheme.px(this, 32));
         card.addView(tvSessionInfo);
@@ -165,8 +167,7 @@ public final class CastStudioActivity extends Activity implements CastSession.Li
         btnToggle.setOnClickListener(v -> {
             boolean next = !CastService.enabled(this);
             CastService.setEnabled(this, next);
-            LumaTheme.toast(this, next ? "已开启局域网 DLNA 投屏接收" : "已关闭投屏接收服务");
-            LumaApp.MAIN.postDelayed(this::refreshSnapshot, 350L);
+            refreshSnapshot();
         });
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(this, 70));
@@ -182,6 +183,11 @@ public final class CastStudioActivity extends Activity implements CastSession.Li
                 i.putExtra("cast", true);
                 i.putExtra("title", TextUtils.isEmpty(m.title) ? "手机投屏影片" : m.title);
                 i.putExtra("driveId", CoreBridge.DRIVE_STREAM);
+                CastSession session = CastSession.get();
+                long position = session.position();
+                if (position > 0 && (session.duration() <= 0 || position < session.duration())) {
+                    i.putExtra("positionMs", position);
+                }
                 startActivity(i);
             }
         });
@@ -298,16 +304,20 @@ public final class CastStudioActivity extends Activity implements CastSession.Li
         tvDeviceName.setText(TextUtils.isEmpty(name) ? "流光影院" : name);
         tvEndpoint.setText(!en
                 ? "投屏监听已停用"
-                : (TextUtils.isEmpty(addr) ? "正在获取局域网 IP 地址…" : ("UPnP Renderer · http://" + addr + "/description.xml")));
+                : (TextUtils.isEmpty(addr) ? "正在获取局域网 IP 地址…" : ("http://" + addr + "/description.xml")));
 
-        if (media != null && !TextUtils.isEmpty(media.uri) && !CastSession.NO_MEDIA.equals(cs.state())) {
-            String title = TextUtils.isEmpty(media.title) ? media.uri : media.title;
-            tvSessionInfo.setText("当前投屏会话：" + title + "  (" + cs.state() + ")");
+        if (en && media != null && !TextUtils.isEmpty(media.uri) && !CastSession.NO_MEDIA.equals(cs.state())) {
+            String title = TextUtils.isEmpty(media.title) ? Uri.parse(media.uri).getLastPathSegment() : media.title;
+            if (TextUtils.isEmpty(title)) title = "投屏视频";
+            String state = cs.state();
+            String label = CastSession.PLAYING.equals(state) ? "正在播放" : CastSession.PAUSED.equals(state)
+                    ? "已暂停" : CastSession.STOPPED.equals(state) ? "已停止" : "正在连接";
+            tvSessionInfo.setText(label + " · " + title);
             btnResumeCast.setVisibility(View.VISIBLE);
         } else {
             tvSessionInfo.setText(running
                     ? "当前空闲，随时接受同一局域网下的手机视频投屏。"
-                    : "开启后常驻后台轻量监听，零额外耗电。");
+                    : (en ? "连接局域网后可接收手机投屏。" : "开启接收后，手机可在同一局域网内找到这台电视。"));
             btnResumeCast.setVisibility(View.GONE);
         }
 

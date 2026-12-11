@@ -1,7 +1,13 @@
 package dev.luma.tv;
 
 import android.net.Uri;
+import android.text.Html;
+import android.text.TextUtils;
+import androidx.media3.common.C;
 import androidx.media3.common.text.Cue;
+import androidx.media3.extractor.text.SubtitleParser;
+import androidx.media3.extractor.text.ssa.SsaParser;
+import androidx.media3.extractor.text.webvtt.WebvttParser;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -11,6 +17,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -26,18 +33,21 @@ final class SidecarSubtitle {
     private static final Pattern VTT_SHORT_TIME = Pattern.compile(
             "(\\d{2}):(\\d{2})\\.(\\d{1,3})\\s*-->\\s*(\\d{2}):(\\d{2})\\.(\\d{1,3})");
     private static final Pattern ASS_TIME = Pattern.compile("(\\d+):(\\d{2}):(\\d{2})\\.(\\d{1,3})");
-    private static final Pattern HTML_TAG = Pattern.compile("<[^>]+>");
     private static final Pattern ASS_TAG = Pattern.compile("\\{[^}]*\\}");
 
     static final class Entry implements Comparable<Entry> {
         final long startMs;
         final long endMs;
-        final String text;
+        final Cue cue;
 
-        Entry(long startMs, long endMs, String text) {
+        Entry(long startMs, long endMs, Cue cue) {
             this.startMs = startMs;
             this.endMs = endMs;
-            this.text = text;
+            this.cue = cue;
+        }
+
+        Entry(long startMs, long endMs, CharSequence text) {
+            this(startMs, endMs, new Cue.Builder().setText(text).build());
         }
 
         @Override
@@ -48,9 +58,16 @@ final class SidecarSubtitle {
     }
 
     private final List<Entry> entries;
+    private final long[] latestEndThrough;
 
     private SidecarSubtitle(List<Entry> entries) {
         this.entries = entries;
+        latestEndThrough = new long[entries.size()];
+        long latest = 0L;
+        for (int i = 0; i < entries.size(); i++) {
+            latest = Math.max(latest, entries.get(i).endMs);
+            latestEndThrough[i] = latest;
+        }
     }
 
     static SidecarSubtitle loadFromFileUri(String uriString) throws IOException {
@@ -102,12 +119,60 @@ final class SidecarSubtitle {
         text = text.replace("\r\n", "\n").replace('\r', '\n');
         List<Entry> list;
         if (text.contains("[Events]") && text.contains("Dialogue:")) {
-            list = parseAss(text);
+            // Media3 1.8 looks ahead for the next section before processing the current
+            // line. A blank separator preserves the last PlayRes/Style in compact ASS files.
+            list = parseTimedCues(new SsaParser(), text.replace("\n[", "\n\n["));
+            if (list.isEmpty()) list = parseAss(text);
+        } else if (text.startsWith("WEBVTT")) {
+            list = parseTimedCues(new WebvttParser(), text);
+            if (list.isEmpty()) list = parseSrtOrVtt(text);
         } else {
             list = parseSrtOrVtt(text);
         }
         Collections.sort(list);
-        return new SidecarSubtitle(list);
+        // Stereo tracks may position the same dialogue once per eye. Keep one readable
+        // copy per interval, retaining the timing and emphasis of the original cue.
+        List<Entry> distinct = new ArrayList<>(list.size());
+        HashMap<String, Integer> seenText = new HashMap<>();
+        Entry previous = null;
+        for (Entry entry : list) {
+            if (previous == null || entry.startMs != previous.startMs || entry.endMs != previous.endMs) {
+                seenText.clear();
+            }
+            String words = entry.cue.text.toString();
+            Integer found = seenText.get(words);
+            if (found == null) {
+                seenText.put(words, distinct.size());
+                distinct.add(entry);
+            } else {
+                Entry first = distinct.get(found);
+                if (first.cue.position != entry.cue.position || first.cue.line != entry.cue.line) {
+                    // An SBS pair shares one centered text plane on a conventional TV.
+                    Cue centered = first.cue.buildUpon().setPosition(Cue.DIMEN_UNSET)
+                            .setLine(Cue.DIMEN_UNSET, Cue.TYPE_UNSET).setTextAlignment(null).build();
+                    distinct.set(found, new Entry(first.startMs, first.endMs, centered));
+                }
+            }
+            previous = entry;
+        }
+        return new SidecarSubtitle(distinct);
+    }
+
+    private static List<Entry> parseTimedCues(SubtitleParser parser, String text) {
+        List<Entry> entries = new ArrayList<>();
+        try {
+            parser.parse(text.getBytes(StandardCharsets.UTF_8), SubtitleParser.OutputOptions.allCues(), sample -> {
+                if (sample.startTimeUs == C.TIME_UNSET || sample.durationUs <= 0) return;
+                for (Cue cue : sample.cues) {
+                    if (!TextUtils.isEmpty(cue.text)) {
+                        entries.add(new Entry(sample.startTimeUs / 1000, sample.endTimeUs / 1000, cue));
+                    }
+                }
+            });
+        } catch (RuntimeException malformed) {
+            entries.clear();
+        }
+        return entries;
     }
 
     boolean isEmpty() {
@@ -132,15 +197,16 @@ final class SidecarSubtitle {
             else hi = mid;
         }
         List<Cue> active = null;
-        for (int i = lo - 1; i >= 0; i--) {
+        for (int i = lo - 1; i >= 0 && latestEndThrough[i] > shifted; i--) {
             Entry e = entries.get(i);
-            if (shifted - e.startMs > 600_000L && e.endMs < shifted) break;
             if (shifted >= e.startMs && shifted < e.endMs) {
                 if (active == null) active = new ArrayList<>(2);
-                active.add(0, new Cue.Builder().setText(e.text).build());
+                active.add(e.cue);
             }
         }
-        return active == null ? Collections.emptyList() : active;
+        if (active == null) return Collections.emptyList();
+        Collections.reverse(active);
+        return active;
     }
 
     private static List<Entry> parseSrtOrVtt(String text) {
@@ -169,8 +235,8 @@ final class SidecarSubtitle {
                     body.append(lines[i].trim());
                     i++;
                 }
-                String cleaned = cleanSrt(body.toString());
-                if (!cleaned.isEmpty()) out.add(new Entry(start, end, cleaned));
+                CharSequence cleaned = cleanSrt(body.toString());
+                if (cleaned.length() > 0) out.add(new Entry(start, end, cleaned));
             } else {
                 i++;
             }
@@ -205,7 +271,7 @@ final class SidecarSubtitle {
             } else if (line.startsWith("Dialogue:")) {
                 String rest = line.substring(9).trim();
                 String[] parts = rest.split(",", textIdx + 1);
-                if (parts.length <= textIdx) continue;
+                if (parts.length <= Math.max(textIdx, Math.max(startIdx, endIdx))) continue;
                 long start = parseAssTime(parts[startIdx].trim());
                 long end = parseAssTime(parts[endIdx].trim());
                 if (start >= 0 && end > start) {
@@ -238,10 +304,11 @@ final class SidecarSubtitle {
         return ((hours * 3600L + mins * 60L + secs) * 1000L) + ms;
     }
 
-    private static String cleanSrt(String s) {
-        String out = HTML_TAG.matcher(s).replaceAll("");
-        out = ASS_TAG.matcher(out).replaceAll("");
-        return out.trim();
+    @SuppressWarnings("deprecation")
+    private static CharSequence cleanSrt(String s) {
+        String cleaned = ASS_TAG.matcher(s).replaceAll("").trim();
+        if (cleaned.indexOf('<') < 0 && cleaned.indexOf('&') < 0) return cleaned;
+        return Html.fromHtml(cleaned.replace("\n", "<br>"));
     }
 
     private static String cleanAss(String s) {

@@ -105,8 +105,8 @@ final class Ssdp implements Closeable {
         timers.scheduleWithFixedDelay(() -> announce("ssdp:alive"), 30, 60, TimeUnit.SECONDS);
     }
 
-    String address() {
-        return link.address.getHostAddress();
+    boolean isBoundTo(Link candidate) {
+        return link.address.equals(candidate.address) && link.nif.equals(candidate.nif);
     }
 
     private String usn(String target) {

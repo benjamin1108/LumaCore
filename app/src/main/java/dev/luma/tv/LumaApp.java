@@ -7,6 +7,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
 import dev.luma.tv.cast.CastService;
+import dev.luma.tv.ui.TvNotice;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -25,6 +26,7 @@ public final class LumaApp extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        TvNotice.install(this);
         CastService.setLauncher((context, media) -> {
             if (media == null || TextUtils.isEmpty(media.uri)) return;
             Intent i = new Intent(context, PlaybackActivity.class);

@@ -3,7 +3,10 @@ package dev.luma.tv;
 import android.content.Context;
 import android.content.SharedPreferences;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -109,6 +112,83 @@ public final class CinemaPrefs {
 
     public static void setSubtitleScaleIndex(Context c, int idx) {
         prefs(c).edit().putInt("sub_scale_idx", Math.max(0, Math.min(3, idx))).apply();
+    }
+
+    private static final List<String> ENGLISH_SIZES = Collections.unmodifiableList(
+            Arrays.asList("60%", "65%", "70%", "75%", "80%", "85%", "90%"));
+    private static final List<String> COLOR_NAMES = Collections.unmodifiableList(
+            Arrays.asList("跟随主题", "暖米白", "浅金", "浅蓝", "薄荷绿", "淡紫", "自定义调色盘"));
+    private static final int[] PRESET_COLORS = {0xFFF2E7D1, 0xFFF1D391, 0xFFB9DFFD, 0xFFB4F2D3, 0xFFDDCEF7};
+
+    public enum SubtitleStyle {
+        ENGLISH_SCALE("英文相对字号", "相对于中文字幕字号", "sub_english_scale", 2, ENGLISH_SIZES),
+        CHINESE_COLOR("中文字幕颜色", "设置中文字幕的文字颜色", "sub_chinese_color", 0, COLOR_NAMES),
+        ENGLISH_COLOR("英文字幕颜色", "设置英文字幕的文字颜色", "sub_english_color", 0, COLOR_NAMES);
+
+        final String title, description;
+        private final String key;
+        private final int defaultIndex;
+        private final List<String> labels;
+
+        SubtitleStyle(String title, String description, String key, int defaultIndex, List<String> labels) {
+            this.title = title;
+            this.description = description;
+            this.key = key;
+            this.defaultIndex = defaultIndex;
+            this.labels = labels;
+        }
+
+        int selected(Context c) {
+            int index = prefs(c).getInt(key, defaultIndex);
+            return index >= 0 && index < labels.size() ? index : defaultIndex;
+        }
+
+        void select(Context c, int index) {
+            if (index >= 0 && index < labels.size()) prefs(c).edit().putInt(key, index).apply();
+        }
+
+        boolean isCustom(int index) {
+            return this != ENGLISH_SCALE && index == labels.size() - 1;
+        }
+
+        void selectCustomColor(Context c, int rgb) {
+            if (this == ENGLISH_SCALE) return;
+            prefs(c).edit().putInt(key + "_rgb", rgb | 0xFF000000).putInt(key, labels.size() - 1).apply();
+        }
+
+        List<String> options(Context c) {
+            if (this == ENGLISH_SCALE || !prefs(c).contains(key + "_rgb")) return labels;
+            List<String> choices = new ArrayList<>(labels);
+            choices.set(labels.size() - 1, "自定义调色盘 · " + customHex(c));
+            return choices;
+        }
+
+        String currentLabel(Context c) {
+            int index = selected(c);
+            return isCustom(index) ? customHex(c) : labels.get(index);
+        }
+
+        private String customHex(Context c) {
+            return String.format(Locale.ROOT, "#%06X", prefs(c).getInt(key + "_rgb", PRESET_COLORS[0]) & 0x00FFFFFF);
+        }
+
+        private int color(Context c, int themeDefault) {
+            int index = selected(c);
+            if (index == 0) return themeDefault;
+            return isCustom(index) ? prefs(c).getInt(key + "_rgb", themeDefault) : PRESET_COLORS[index - 1];
+        }
+    }
+
+    public static float subtitleEnglishScaleRatio(Context c) {
+        return (60 + 5 * SubtitleStyle.ENGLISH_SCALE.selected(c)) / 100f;
+    }
+
+    public static int subtitleChineseColor(Context c, int themeDefault) {
+        return SubtitleStyle.CHINESE_COLOR.color(c, themeDefault);
+    }
+
+    public static int subtitleEnglishColor(Context c, int themeDefault) {
+        return SubtitleStyle.ENGLISH_COLOR.color(c, themeDefault);
     }
 
     /** 0=底部, 1=偏上, 2=顶部 */

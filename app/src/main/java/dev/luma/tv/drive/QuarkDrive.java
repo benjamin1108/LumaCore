@@ -286,44 +286,42 @@ public final class QuarkDrive {
 
         try (Response res = HTTP.newCall(req).execute()) {
             updateSessionCookiesIfChanged(context, session, res.headers("Set-Cookie"));
-            String body = res.body() == null ? "" : res.body().string();
-            if (res.code() == 401 || res.code() == 403) {
-                throw new AuthExpiredException("夸克登录状态已失效，请重新扫码。");
-            }
-            JSONObject json = parseJson(body);
-            if (!res.isSuccessful() || json == null) {
-                throw new IOException("夸克目录读取失败（HTTP " + res.code() + "）。");
-            }
-            int code = json.optInt("code", -1);
-            int status = json.optInt("status", 200);
-            if (status == 401 || code == 31001) {
-                throw new AuthExpiredException("夸克登录状态已失效，请重新扫码。");
-            }
-            if (code != 0) {
-                String msg = json.optString("message", "读取目录失败");
-                throw new IOException(msg);
-            }
-            JSONObject data = json.optJSONObject("data");
-            JSONArray list = data == null ? null : data.optJSONArray("list");
-            List<Entry> entries = new ArrayList<>();
-            if (list != null) {
-                for (int i = 0; i < list.length(); i++) {
-                    JSONObject row = list.optJSONObject(i);
-                    if (row == null) continue;
-                    String fid = row.optString("fid", "");
-                    String name = row.optString("file_name", "");
-                    if (fid.isEmpty() || name.isEmpty()) continue;
-                    boolean dir = row.optBoolean("dir", false) || row.optInt("file_type", 1) == 0;
-                    long size = row.optLong("size", 0L);
-                    int category = row.optInt("category", 0);
-                    entries.add(new Entry(fid, name, dir, size, category));
-                }
-            }
-            JSONObject meta = json.optJSONObject("metadata");
-            int total = meta == null ? entries.size() : meta.optInt("_total", entries.size());
-            boolean hasMore = page * PAGE_SIZE < total && !entries.isEmpty();
-            return new Page(entries, hasMore);
+            return parsePage(readDriveReply(res, "夸克目录读取失败"), page);
         }
+    }
+
+    static Page parsePage(JSONObject json, int page) throws IOException {
+        JSONObject data = json.optJSONObject("data");
+        JSONArray list = data == null ? null : data.optJSONArray("list");
+        if (list == null) throw new IOException("夸克返回的目录格式无效。");
+        List<Entry> entries = new ArrayList<>();
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject row = list.optJSONObject(i);
+            if (row == null) continue;
+            String fid = row.optString("fid", "");
+            String name = row.optString("file_name", "");
+            if (fid.isEmpty() || name.isEmpty()) continue;
+            boolean dir = row.optBoolean("dir", false) || row.optInt("file_type", 1) == 0;
+            long size = row.optLong("size", 0L);
+            int category = row.optInt("category", 0);
+            entries.add(new Entry(fid, name, dir, size, category));
+        }
+        JSONObject meta = json.optJSONObject("metadata");
+        long total = meta == null ? -1L : meta.optLong("_total", -1L);
+        boolean more = total >= 0 ? (long) page * PAGE_SIZE < total : list.length() >= PAGE_SIZE;
+        return new Page(entries, more && list.length() > 0);
+    }
+
+    static JSONObject readDriveReply(Response response, String error) throws IOException {
+        int http = response.code();
+        if (http == 401 || http == 403) throw new AuthExpiredException("夸克登录状态已失效，请重新扫码。");
+        JSONObject json = parseJson(response.body() == null ? "" : response.body().string());
+        if (!response.isSuccessful() || json == null) throw new IOException(error + "（HTTP " + http + "）。");
+        if (json.optInt("status") == 401 || json.optInt("code") == 31001) {
+            throw new AuthExpiredException("夸克登录状态已失效，请重新扫码。");
+        }
+        if (json.optInt("code", -1) != 0) throw new IOException(json.optString("message", error));
+        return json;
     }
 
     /** Resolves the direct original-file download/stream URL for a Quark file ID. */
@@ -348,22 +346,13 @@ public final class QuarkDrive {
 
         try (Response res = HTTP.newCall(req).execute()) {
             updateSessionCookiesIfChanged(context, session, res.headers("Set-Cookie"));
-            String body = res.body() == null ? "" : res.body().string();
-            if (res.code() == 401 || res.code() == 403) {
-                throw new AuthExpiredException("夸克登录状态已失效，请重新扫码。");
-            }
-            JSONObject json = parseJson(body);
-            if (!res.isSuccessful() || json == null) {
-                throw new IOException("无法获取夸克影片直链（HTTP " + res.code() + "）。");
-            }
-            if (json.optInt("code", -1) != 0) {
-                throw new IOException(json.optString("message", "无法获取夸克影片直链。"));
-            }
+            JSONObject json = readDriveReply(res, "无法获取夸克影片直链");
             JSONArray data = json.optJSONArray("data");
-            if (data == null || data.length() == 0) {
+            JSONObject file = data == null ? null : data.optJSONObject(0);
+            if (file == null) {
                 throw new IOException("此文件没有可用的直链地址。");
             }
-            String downloadUrl = data.optJSONObject(0).optString("download_url", "");
+            String downloadUrl = file.optString("download_url", "");
             if (downloadUrl.isEmpty()) {
                 throw new IOException("此文件当前没有可播放的直链。");
             }

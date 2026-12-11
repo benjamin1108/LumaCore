@@ -21,6 +21,12 @@ import org.json.JSONObject;
 final class WatchHistory {
     static final String DRIVE_XUNLEI = "xunlei";
     static final String DRIVE_LOCAL = "local";
+    static final String DRIVE_STREAM = "stream";
+
+    static String sourceForUri(Uri uri) {
+        String scheme = uri == null ? null : uri.getScheme();
+        return "https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme) ? DRIVE_STREAM : DRIVE_LOCAL;
+    }
 
     private final Context context;
     private static final String KEY = "watch-history";
@@ -35,7 +41,22 @@ final class WatchHistory {
             String data = DeviceVault.read(context, KEY);
             if (data == null) return result;
             JSONArray a = new JSONArray(data);
-            for (int i = 0; i < a.length(); i++) result.add(a.getJSONObject(i));
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject row = a.getJSONObject(i);
+                if (row.optString("drive").isEmpty() && !row.optString("uri").isEmpty()) {
+                    Uri uri = Uri.parse(row.optString("uri"));
+                    row.put("drive", sourceForUri(uri));
+                    if (row.optString("title").isEmpty()) row.put("title", uri.getLastPathSegment());
+                }
+                if ("quark".equals(row.optString("drive"))) {
+                    row.put("drive", MediaHttp.QUARK_NATIVE);
+                    String id = row.optString("fileId");
+                    if (!id.isEmpty() && ("quark:" + id).equals(row.optString("key"))) {
+                        row.put("key", stableKey(MediaHttp.QUARK_NATIVE, id, row.optString("uri")));
+                    }
+                }
+                result.add(row);
+            }
         } catch (Exception e) {
             android.util.Log.w("LumaHistory", "History could not be opened");
         }
@@ -61,18 +82,28 @@ final class WatchHistory {
 
     /** Looks up a recorded entry by cloud (drive + fileId) or URI, falling back to exact filename match. */
     JSONObject findMatch(String drive, String fileId, String uri, String filename) {
+        return findMatch(all(), drive, fileId, uri, filename);
+    }
+
+    static JSONObject findMatch(List<JSONObject> rows, String drive, String fileId, String uri, String filename) {
         String key = stableKey(drive, fileId, uri);
-        for (JSONObject row : all()) {
+        JSONObject legacyMatch = null;
+        boolean ambiguous = false;
+        for (JSONObject row : rows) {
             if (!key.isEmpty() && key.equals(stableKey(row))) return row;
             if (!TextUtils.isEmpty(uri) && uri.equals(row.optString("uri"))) return row;
             if (!TextUtils.isEmpty(filename)
                     && !TextUtils.isEmpty(drive)
                     && drive.equals(row.optString("drive"))
+                    && row.optString("fileId").isEmpty()
+                    && (TextUtils.isEmpty(uri) || row.optString("uri").isEmpty()
+                            || DRIVE_XUNLEI.equals(drive) || MediaHttp.QUARK_NATIVE.equals(drive) || "quark".equals(drive))
                     && filename.equals(row.optString("title"))) {
-                return row;
+                ambiguous |= legacyMatch != null;
+                legacyMatch = row;
             }
         }
-        return null;
+        return ambiguous ? null : legacyMatch;
     }
 
     void record(Intent media, long position, long duration) throws Exception {
@@ -108,7 +139,7 @@ final class WatchHistory {
         row.put("duration", Math.max(0, duration));
         row.put("updatedAt", System.currentTimeMillis());
 
-        for (String name : new String[] {"subtitleNames", "subtitleUris"}) {
+        for (String name : FolderMediaHelper.SUBTITLE_EXTRAS) {
             ArrayList<String> values = media.getStringArrayListExtra(name);
             if (values != null) row.put(name, new JSONArray(values));
         }
@@ -134,18 +165,22 @@ final class WatchHistory {
             if (key.equals(stableKey(rows.get(i)))) rows.remove(i);
         }
         save(rows);
+        WatchArtwork.remove(context, key);
     }
 
     void clear() throws IOException {
         DeviceVault.write(context, KEY, null);
+        WatchArtwork.clear(context);
     }
 
     void removeDrive(String id) throws Exception {
         List<JSONObject> rows = all();
+        List<String> removed = new ArrayList<>();
         for (int i = rows.size() - 1; i >= 0; i--) {
-            if (id.equals(rows.get(i).optString("drive"))) rows.remove(i);
+            if (id.equals(rows.get(i).optString("drive"))) removed.add(stableKey(rows.remove(i)));
         }
         save(rows);
+        for (String key : removed) WatchArtwork.remove(context, key);
     }
 
     public Intent restore(Context context, Class<?> playerActivityClass, JSONObject row, boolean fromBeginning) {
@@ -170,7 +205,7 @@ final class WatchHistory {
         if (i.getData() != null && "content".equalsIgnoreCase(i.getData().getScheme())) {
             i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         }
-        for (String name : new String[] {"subtitleNames", "subtitleUris"}) {
+        for (String name : FolderMediaHelper.SUBTITLE_EXTRAS) {
             JSONArray array = row.optJSONArray(name);
             if (array != null) {
                 ArrayList<String> values = new ArrayList<>();

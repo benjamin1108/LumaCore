@@ -7,7 +7,6 @@ import androidx.media3.common.C;
 import androidx.media3.datasource.BaseDataSource;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
-import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
@@ -32,10 +31,10 @@ import okhttp3.Response;
 import okhttp3.ResponseBody;
 
 /**
- * High-throughput 16-connection parallel HTTP Range DataSource for Media3 ExoPlayer:
- * - 1 MiB chunks with 16 concurrent workers
- * - Slow-pipe circuit breaker: cancels stalled/throttled connections (<250 KB/s) and retries
- * - Two-tier sliding cache: hot RAM window (~12 MiB) + bounded local disk ring cache (~80 MiB)
+ * Parallel HTTP Range DataSource for Media3 ExoPlayer:
+ * - 1 MiB chunks with 6 concurrent workers
+ * - Slow-pipe circuit breaker for range reads
+ * - Two-tier sliding cache with up to 32 MiB of read-ahead
  * - Live aggregate throughput tracker for HUD speed display
  */
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
@@ -45,7 +44,8 @@ final class ParallelHttpDataSource extends BaseDataSource {
     private static final int RAM_AHEAD = 8;            // Keep next 8 MiB hot in RAM
     private static final int DISK_AHEAD = 32;          // Prefetch up to 32 MiB ahead on disk
     private static final long SLOW_CHUNK_MS = 6000L;   // Cancel & retry if 1 MiB takes > 6s
-    private static final Pattern CONTENT_RANGE = Pattern.compile("bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)");
+    private static final Pattern CONTENT_RANGE = Pattern.compile("bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern UNSATISFIED_RANGE = Pattern.compile("bytes\\s+\\*/(\\d+)", Pattern.CASE_INSENSITIVE);
 
     private static final ExecutorService POOL = Executors.newFixedThreadPool(6, r -> {
         Thread t = new Thread(r, "luma-net");
@@ -107,11 +107,17 @@ final class ParallelHttpDataSource extends BaseDataSource {
     }
 
     private static final class ChunkSlot {
+        final int startOffset;
         byte[] ramData;
         File diskFile;
         IOException error;
         boolean done;
         volatile Call call;
+        volatile boolean cancelled;
+
+        ChunkSlot(int startOffset) {
+            this.startOffset = startOffset;
+        }
     }
 
     private final File cacheRoot;
@@ -121,8 +127,10 @@ final class ParallelHttpDataSource extends BaseDataSource {
 
     private File sessionDir;
     private Uri uri;
-    private String url;
+    private Request request;
     private long totalLength = C.LENGTH_UNSET;
+    private long requestedEnd = C.LENGTH_UNSET;
+    private long lastPrefetchIndex = -1;
     private long position;
     private long bytesRemaining = C.LENGTH_UNSET;
     private boolean opened;
@@ -143,8 +151,9 @@ final class ParallelHttpDataSource extends BaseDataSource {
         closeInternal();
         closed = false;
         uri = dataSpec.uri;
-        url = uri.toString();
         position = dataSpec.position;
+        requestedEnd = dataSpec.length == C.LENGTH_UNSET ? C.LENGTH_UNSET : position + dataSpec.length;
+        lastPrefetchIndex = -1;
         transferInitializing(dataSpec);
 
         sessionDir = new File(cacheRoot, "s" + SESSION_SEQ.getAndIncrement());
@@ -158,18 +167,25 @@ final class ParallelHttpDataSource extends BaseDataSource {
             if (specEnd < rangeEnd) rangeEnd = specEnd;
         }
 
-        Request.Builder rb = new Request.Builder()
-                .url(url)
-                .header("Range", "bytes=" + rangeStart + "-" + rangeEnd);
+        Request.Builder rb = new Request.Builder().url(uri.toString());
         if (userAgent != null && !userAgent.isEmpty()) rb.header("User-Agent", userAgent);
         for (Map.Entry<String, String> h : dataSpec.httpRequestHeaders.entrySet()) {
             rb.header(h.getKey(), h.getValue());
         }
 
         long t0 = System.currentTimeMillis();
-        Call call = client.newCall(rb.build());
+        request = rb.header("Accept-Encoding", "identity").build();
+        Call call = client.newCall(rangeRequest(request, rangeStart, rangeEnd));
         Response res = call.execute();
         int code = res.code();
+        if (code == 416 && isEndOfInput(res, position)) {
+            res.close();
+            totalLength = position;
+            bytesRemaining = 0;
+            opened = true;
+            transferStarted(dataSpec);
+            return 0;
+        }
         if (code != 206 && code != 200) {
             res.close();
             Log.e(TAG, "Open failed HTTP " + code + " host=" + uri.getHost());
@@ -183,11 +199,9 @@ final class ParallelHttpDataSource extends BaseDataSource {
         }
 
         if (code == 200) {
-            fallbackResponse = res;
-            fallbackStream = body.byteStream();
-            if (position > 0) skipFully(fallbackStream, position);
+            useSequentialResponse(res);
             long contentLen = body.contentLength();
-            totalLength = contentLen > 0 ? contentLen : C.LENGTH_UNSET;
+            totalLength = contentLen >= 0 ? contentLen : C.LENGTH_UNSET;
             bytesRemaining = dataSpec.length != C.LENGTH_UNSET
                     ? dataSpec.length
                     : (totalLength != C.LENGTH_UNSET ? totalLength - position : C.LENGTH_UNSET);
@@ -205,20 +219,22 @@ final class ParallelHttpDataSource extends BaseDataSource {
             bytesRemaining = C.LENGTH_UNSET;
         }
 
-        // Only prefetch 1 immediate next chunk on open(); full 6-thread prefetch kicks in once
-        // sequential reads begin, preventing HTTP 503 bursts during MP4 moov header probing.
+        // Start prefetch only after Media3 consumes data. Header probes may close immediately.
         byte[] firstBytes;
-        try {
-            firstBytes = readStreamTracked(body.byteStream(), Long.MAX_VALUE);
-        } finally {
-            res.close();
+        try (res) {
+            firstBytes = readRange(res, rangeStart, rangeEnd, Long.MAX_VALUE);
+        } catch (RangeUnavailableException e) {
+            openSequential();
+            opened = true;
+            transferStarted(dataSpec);
+            return bytesRemaining;
         }
         long dt = Math.max(1L, System.currentTimeMillis() - t0);
         Log.i(TAG, "Opened host=" + uri.getHost() + " pos=" + position
                 + " total=" + totalLength + " first=" + (firstBytes.length / 1024)
                 + "KB in " + dt + "ms (" + (firstBytes.length / dt) + " KB/s)");
 
-        ChunkSlot slot = new ChunkSlot();
+        ChunkSlot slot = new ChunkSlot(0);
         slot.ramData = firstBytes;
         slot.done = true;
         chunks.put(firstChunkIdx, slot);
@@ -234,15 +250,7 @@ final class ParallelHttpDataSource extends BaseDataSource {
         if (bytesRemaining == 0) return C.RESULT_END_OF_INPUT;
 
         if (fallbackStream != null) {
-            int toRead = bytesRemaining == C.LENGTH_UNSET
-                    ? length : (int) Math.min(length, bytesRemaining);
-            int n = fallbackStream.read(buffer, offset, toRead);
-            if (n == -1) return C.RESULT_END_OF_INPUT;
-            recordDownloadedBytes(n);
-            position += n;
-            if (bytesRemaining != C.LENGTH_UNSET) bytesRemaining -= n;
-            bytesTransferred(n);
-            return n;
+            return readSequential(buffer, offset, length);
         }
 
         if (totalLength != C.LENGTH_UNSET && position >= totalLength) {
@@ -252,8 +260,24 @@ final class ParallelHttpDataSource extends BaseDataSource {
         long chunkIdx = position / CHUNK_SIZE;
         int offsetInChunk = (int) (position - chunkIdx * CHUNK_SIZE);
 
-        ChunkSlot slot = ensureChunk(chunkIdx, true);
-        byte[] data = waitForChunkBytes(slot);
+        ChunkSlot slot = ensureChunk(chunkIdx, 0, true);
+        byte[] data;
+        try {
+            data = waitForChunkBytes(slot);
+            // A short 206 with an unknown total may be a server-side cap. Ask for the
+            // unread tail at the actual cursor; a 416 at that cursor confirms EOF.
+            if (totalLength == C.LENGTH_UNSET && data != null && data.length > 0
+                    && offsetInChunk >= slot.startOffset + data.length) {
+                chunks.remove(chunkIdx, slot);
+                slot = ensureChunk(chunkIdx, offsetInChunk, true);
+                data = waitForChunkBytes(slot);
+            }
+        } catch (RangeUnavailableException e) {
+            cancelChunks();
+            openSequential();
+            return readSequential(buffer, offset, length);
+        }
+        offsetInChunk -= slot.startOffset;
         if (data == null || offsetInChunk >= data.length) {
             return C.RESULT_END_OF_INPUT;
         }
@@ -269,7 +293,8 @@ final class ParallelHttpDataSource extends BaseDataSource {
         bytesTransferred(toCopy);
 
         evictOldChunks(chunkIdx - 1);
-        if (totalLength != C.LENGTH_UNSET && (bytesRemaining == C.LENGTH_UNSET || bytesRemaining > 0)) {
+        if (lastPrefetchIndex != chunkIdx && totalLength != C.LENGTH_UNSET && bytesRemaining != 0) {
+            lastPrefetchIndex = chunkIdx;
             schedulePrefetch(chunkIdx);
         }
         return toCopy;
@@ -278,6 +303,39 @@ final class ParallelHttpDataSource extends BaseDataSource {
     @Override
     public Uri getUri() {
         return uri;
+    }
+
+    private void openSequential() throws IOException {
+        Request fullRequest = request.newBuilder().removeHeader("Range").build();
+        useSequentialResponse(client.newCall(fullRequest).execute());
+    }
+
+    private void useSequentialResponse(Response response) throws IOException {
+        try {
+            ResponseBody body = response.body();
+            if (response.code() != 200 || body == null) {
+                throw new IOException("视频服务器无法切换到连续下载（HTTP " + response.code() + "）");
+            }
+            if (body.contentLength() >= 0 && position > body.contentLength()) throw new EOFException();
+            InputStream stream = body.byteStream();
+            skipFully(stream, position);
+            fallbackResponse = response;
+            fallbackStream = stream;
+        } catch (IOException e) {
+            response.close();
+            throw e;
+        }
+    }
+
+    private int readSequential(byte[] buffer, int offset, int length) throws IOException {
+        int toRead = bytesRemaining == C.LENGTH_UNSET ? length : (int) Math.min(length, bytesRemaining);
+        int n = fallbackStream.read(buffer, offset, toRead);
+        if (n == -1) return C.RESULT_END_OF_INPUT;
+        recordDownloadedBytes(n);
+        position += n;
+        if (bytesRemaining != C.LENGTH_UNSET) bytesRemaining -= n;
+        bytesTransferred(n);
+        return n;
     }
 
     @Override
@@ -298,90 +356,98 @@ final class ParallelHttpDataSource extends BaseDataSource {
             fallbackResponse.close();
             fallbackResponse = null;
         }
-        List<ChunkSlot> toCancel = new ArrayList<>(chunks.values());
-        chunks.clear();
-        for (ChunkSlot s : toCancel) {
-            Call c = s.call;
-            if (c != null) c.cancel();
-            synchronized (s) {
-                s.done = true;
-                s.notifyAll();
-            }
-        }
+        cancelChunks();
         if (sessionDir != null) {
             deleteDir(sessionDir);
             sessionDir = null;
         }
     }
 
+    private void cancelChunks() {
+        List<ChunkSlot> toCancel = new ArrayList<>(chunks.values());
+        chunks.clear();
+        for (ChunkSlot s : toCancel) {
+            synchronized (s) {
+                s.cancelled = true;
+                if (s.call != null) s.call.cancel();
+                s.done = true;
+                s.notifyAll();
+            }
+        }
+    }
+
     private void schedulePrefetch(long currentIdx) {
         if (closed || totalLength <= 0) return;
-        long maxIdx = (totalLength - 1L) / CHUNK_SIZE;
+        long end = requestedEnd == C.LENGTH_UNSET ? totalLength : Math.min(totalLength, requestedEnd);
+        long maxIdx = (end - 1L) / CHUNK_SIZE;
         // Keep RAM_AHEAD chunks hot in memory, and up to DISK_AHEAD chunks prefetched onto disk
         long endIdx = Math.min(maxIdx, currentIdx + DISK_AHEAD);
         for (long idx = currentIdx + 1; idx <= endIdx; idx++) {
             boolean keepInRam = (idx - currentIdx) <= RAM_AHEAD;
-            ensureChunk(idx, keepInRam);
+            ensureChunk(idx, 0, keepInRam);
         }
     }
 
-    private ChunkSlot ensureChunk(long idx, boolean keepInRam) {
+    private ChunkSlot ensureChunk(long idx, int startOffset, boolean keepInRam) {
         ChunkSlot existing = chunks.get(idx);
         if (existing != null) return existing;
-        ChunkSlot created = new ChunkSlot();
+        ChunkSlot created = new ChunkSlot(startOffset);
         ChunkSlot prev = chunks.putIfAbsent(idx, created);
         if (prev != null) return prev;
-        POOL.execute(() -> fetchChunk(idx, created, keepInRam));
+        Request base = request;
+        File cacheDir = keepInRam ? null : sessionDir;
+        long chunkStart = idx * CHUNK_SIZE;
+        long start = chunkStart + startOffset;
+        long end = chunkStart + CHUNK_SIZE - 1L;
+        if (totalLength != C.LENGTH_UNSET) end = Math.min(end, totalLength - 1);
+        if (requestedEnd != C.LENGTH_UNSET) end = Math.min(end, requestedEnd - 1);
+        final long lastByte = end;
+        POOL.execute(() -> fetchChunk(idx, created, base, start, lastByte, cacheDir));
         return created;
     }
 
-    private void fetchChunk(long idx, ChunkSlot slot, boolean keepInRam) {
-        if (closed) {
-            finishSlot(slot, null, null, new IOException("Closed"));
-            return;
-        }
-        long start = idx * CHUNK_SIZE;
-        long end = start + CHUNK_SIZE - 1L;
-        if (totalLength > 0 && end >= totalLength) end = totalLength - 1L;
-        if (totalLength > 0 && start >= totalLength) {
-            finishSlot(slot, new byte[0], null, null);
-            return;
-        }
+    private static Request rangeRequest(Request base, long start, long end) {
+        return base.newBuilder().header("Range", "bytes=" + start + "-" + end).build();
+    }
 
+    private void fetchChunk(long idx, ChunkSlot slot, Request base, long start, long end, File cacheDir) {
         IOException lastErr = null;
-        for (int attempt = 0; attempt < 5 && !closed; attempt++) {
-            Request.Builder rb = new Request.Builder()
-                    .url(url)
-                    .header("Range", "bytes=" + start + "-" + end);
-            if (userAgent != null && !userAgent.isEmpty()) rb.header("User-Agent", userAgent);
-            Call call = client.newCall(rb.build());
-            slot.call = call;
+        for (int attempt = 0; attempt < 5 && !slot.cancelled; attempt++) {
+            Call call = client.newCall(rangeRequest(base, start, end));
+            synchronized (slot) {
+                if (slot.cancelled) return;
+                slot.call = call;
+            }
             // On retries 0..2 enforce slow-pipe circuit breaker; on later attempts allow full timeout
             long deadlineMs = attempt < 3 ? System.currentTimeMillis() + SLOW_CHUNK_MS : Long.MAX_VALUE;
             try (Response res = call.execute()) {
                 int code = res.code();
+                if (code == 416 && isEndOfInput(res, start)) {
+                    finishSlot(slot, new byte[0], null, null);
+                    return;
+                }
                 if (code == 503 || code == 429) {
                     lastErr = new IOException("HTTP " + code);
                     long backoff = 400L * (1L << Math.min(attempt, 3));
                     Log.w(TAG, "Rate-limited HTTP " + code + " on chunk " + idx + ", backoff " + backoff + "ms");
-                    sleepQuiet(backoff);
+                    waitForRetry(slot, backoff);
                     continue;
                 }
-                if (code != 206 && code != 200) {
+                if (code == 200) {
+                    lastErr = new RangeUnavailableException();
+                    break;
+                }
+                if (code != 206) {
                     lastErr = new IOException("HTTP " + code);
-                    sleepQuiet(300L);
+                    if (code < 500) break;
+                    waitForRetry(slot, 300L);
                     continue;
                 }
-                ResponseBody body = res.body();
-                if (body == null) {
-                    lastErr = new IOException("Empty body");
-                    continue;
-                }
-                byte[] bytes = readStreamTracked(body.byteStream(), deadlineMs);
-                if (keepInRam || sessionDir == null) {
+                byte[] bytes = readRange(res, start, end, deadlineMs);
+                if (cacheDir == null) {
                     finishSlot(slot, bytes, null, null);
                 } else {
-                    File disk = writeToDisk(idx, bytes);
+                    File disk = writeToDisk(cacheDir, idx, bytes);
                     if (disk != null) {
                         finishSlot(slot, null, disk, null);
                     } else {
@@ -389,13 +455,16 @@ final class ParallelHttpDataSource extends BaseDataSource {
                     }
                 }
                 return;
+            } catch (RangeUnavailableException e) {
+                lastErr = e;
+                break;
             } catch (SlowPipeException slow) {
                 call.cancel();
                 lastErr = slow;
                 Log.d(TAG, "Circuit-breaker tripped on chunk " + idx + " attempt=" + attempt + ", retrying");
             } catch (IOException e) {
                 lastErr = e;
-                sleepQuiet(300L);
+                waitForRetry(slot, 300L);
             } finally {
                 slot.call = null;
             }
@@ -403,17 +472,18 @@ final class ParallelHttpDataSource extends BaseDataSource {
         finishSlot(slot, null, null, lastErr != null ? lastErr : new IOException("Chunk fetch failed"));
     }
 
-    private void sleepQuiet(long ms) {
-        if (closed) return;
-        try {
-            Thread.sleep(ms);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+    private static void waitForRetry(ChunkSlot slot, long ms) {
+        synchronized (slot) {
+            if (slot.cancelled) return;
+            try {
+                slot.wait(ms);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
-    private File writeToDisk(long idx, byte[] bytes) {
-        File dir = sessionDir;
+    private File writeToDisk(File dir, long idx, byte[] bytes) {
         if (closed || dir == null || !dir.isDirectory()) return null;
         File target = new File(dir, "c" + idx + ".bin");
         try (FileOutputStream out = new FileOutputStream(target)) {
@@ -425,19 +495,38 @@ final class ParallelHttpDataSource extends BaseDataSource {
         }
     }
 
-    private byte[] readStreamTracked(InputStream in, long deadlineMs) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream(CHUNK_SIZE);
-        byte[] buf = new byte[32768];
-        int n;
-        while ((n = in.read(buf)) != -1) {
+    private byte[] readRange(Response response, long start, long end, long deadlineMs) throws IOException {
+        String header = response.header("Content-Range", "");
+        Matcher match = CONTENT_RANGE.matcher(header);
+        if (!match.matches()) throw new RangeUnavailableException();
+        long first, last, total;
+        try {
+            first = Long.parseLong(match.group(1));
+            last = Long.parseLong(match.group(2));
+            total = "*".equals(match.group(3)) ? C.LENGTH_UNSET : Long.parseLong(match.group(3));
+        } catch (NumberFormatException e) {
+            throw new IOException("视频分段范围无效", e);
+        }
+        if (first != start || last < first || last > end
+                || (total != C.LENGTH_UNSET && last != Math.min(total - 1L, end))) {
+            throw new RangeUnavailableException();
+        }
+        ResponseBody body = response.body();
+        if (body == null) throw new IOException("Empty body");
+        byte[] data = new byte[(int) (last - first + 1)];
+        InputStream in = body.byteStream();
+        int offset = 0;
+        while (offset < data.length) {
             if (closed) throw new IOException("Closed");
-            out.write(buf, 0, n);
+            int n = in.read(data, offset, Math.min(32768, data.length - offset));
+            if (n < 0) throw new EOFException("视频分段传输中断");
+            offset += n;
             recordDownloadedBytes(n);
             if (deadlineMs != Long.MAX_VALUE && System.currentTimeMillis() > deadlineMs) {
                 throw new SlowPipeException();
             }
         }
-        return out.toByteArray();
+        return data;
     }
 
     private static void finishSlot(ChunkSlot slot, byte[] ram, File disk, IOException err) {
@@ -524,6 +613,11 @@ final class ParallelHttpDataSource extends BaseDataSource {
         }
     }
 
+    private static boolean isEndOfInput(Response response, long position) {
+        Matcher m = UNSATISFIED_RANGE.matcher(response.header("Content-Range", ""));
+        return m.matches() && Long.toString(position).equals(m.group(1));
+    }
+
     private static void skipFully(InputStream in, long n) throws IOException {
         long left = n;
         while (left > 0) {
@@ -540,4 +634,6 @@ final class ParallelHttpDataSource extends BaseDataSource {
     private static final class SlowPipeException extends IOException {
         SlowPipeException() { super("Slow pipe"); }
     }
+
+    private static final class RangeUnavailableException extends IOException {}
 }

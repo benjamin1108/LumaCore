@@ -15,19 +15,13 @@ import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.List;
 
-/**
- * High-framerate D-pad focusable container implementing distinct 10-foot focus physics
- * for all three Luma themes:
- * - OBSIDIAN: 1.05x parallax lift + diagonal specular sheen + 2px pure-white rim (or pure-white button inversion).
- * - MONOLITH: Crisp 140ms mechanical snap + Warm Ivory #ECEAE4 inversion + 6px Signal Orange #FF4F1A bar.
- * - AURORA:   1.05x levitation + ambient radial outer halo + 2.2px cyan-indigo-magenta gradient border.
- */
+/** Bright focus fill for controls and a theme-colored rim for media cards. */
 public final class TvFocusFrame extends FrameLayout {
 
     public enum Style {
         /** Media or source card (artwork/glass surface, rim/glow/inversion on focus) */
         CARD,
-        /** Action button or pill (inverts on Obsidian & Monolith, glowing gradient fill on Aurora) */
+        /** Action button or pill. */
         BUTTON,
         /** List row (e.g. episode row, directory item, settings track row) */
         ROW
@@ -86,7 +80,6 @@ public final class TvFocusFrame extends FrameLayout {
     private Shader cachedHaloShader;
     private Shader cachedSheenShader;
     private Shader cachedAuroraBorderShader;
-    private Shader cachedAuroraFillFocused;
     private Shader cachedAuroraFillRest;
     private String cachedHaloSeed = null;
 
@@ -122,6 +115,7 @@ public final class TvFocusFrame extends FrameLayout {
 
     public void setSelectedState(boolean selected) {
         this.selectedState = selected;
+        setSelected(selected);
         invalidate();
     }
 
@@ -144,11 +138,6 @@ public final class TvFocusFrame extends FrameLayout {
                 new int[] {0xFF5EEAD4, 0xFF818CF8, 0xFFE879F9},
                 new float[] {0f, 0.5f, 1f},
                 Shader.TileMode.CLAMP);
-        cachedAuroraFillFocused = new LinearGradient(
-                0, 0, w, 0,
-                new int[] {0x6E5EEAD4, 0x6E818CF8, 0x6EE879F9},
-                new float[] {0f, 0.5f, 1f},
-                Shader.TileMode.CLAMP);
         cachedAuroraFillRest = new LinearGradient(
                 0, 0, w, 0,
                 new int[] {0x425EEAD4, 0x42818CF8, 0x42E879F9},
@@ -166,24 +155,24 @@ public final class TvFocusFrame extends FrameLayout {
                 ? (normalColor == theme.textPrimary ? 0xFF0D0D0D : 0xFF4A4843)
                 : (normalColor == theme.textPrimary ? 0xFF08080A : 0xFF3F3F46);
         boundTexts.add(new BoundText(tv, normalColor, inv));
-        tv.setTextColor(normalColor);
+        tv.setTextColor(isFocused() && invertsChildrenOnFocus() ? inv : normalColor);
     }
 
     public void bindIcon(ImageView iv, LumaIcons.IconDrawable icon, int normalColor) {
         int inv = theme.isMonolith() ? 0xFF0D0D0D : 0xFF08080A;
+        // Transport controls replace the drawable in the same ImageView on each play/pause.
+        for (int i = 0; i < boundIcons.size(); i++) {
+            if (boundIcons.get(i).holder == iv) {
+                boundIcons.remove(i);
+                break;
+            }
+        }
         boundIcons.add(new BoundIcon(iv, icon, normalColor, inv));
-        icon.setColor(normalColor);
+        icon.setColor(isFocused() && invertsChildrenOnFocus() ? inv : normalColor);
     }
 
     private boolean invertsChildrenOnFocus() {
-        if (theme.isMonolith()) {
-            // In Monolith, buttons and rows invert to warm ivory #ECEAE4; artwork cards keep dark body + orange bar
-            return style == Style.BUTTON || style == Style.ROW;
-        }
-        if (theme.isObsidian()) {
-            return style == Style.BUTTON;
-        }
-        return false;
+        return style == Style.BUTTON || style == Style.ROW;
     }
 
     @Override
@@ -204,27 +193,23 @@ public final class TvFocusFrame extends FrameLayout {
         }
 
         float targetScale = 1f;
-        float targetTx = 0f;
         float targetTy = 0f;
         float targetZ = focused ? LumaTheme.pxf(getContext(), 16f) : 0f;
         long dur = 200L;
 
         if (theme.isMonolith()) {
             dur = 140L;
-            if (focused) {
-                if (style == Style.ROW) targetTx = LumaTheme.pxf(getContext(), 6f);
-                else if (style == Style.CARD) targetTy = -LumaTheme.pxf(getContext(), 4f);
-            }
+            if (focused && style == Style.CARD) targetTy = -LumaTheme.pxf(getContext(), 4f);
         } else if (theme.isAurora()) {
             dur = 230L;
             if (focused) {
-                targetScale = style == Style.CARD ? 1.048f : (style == Style.ROW ? 1.018f : 1.04f);
+                targetScale = style == Style.CARD ? 1.048f : (style == Style.ROW ? 1f : 1.04f);
             }
         } else {
             // OBSIDIAN
             dur = 210L;
             if (focused) {
-                targetScale = style == Style.CARD ? 1.052f : (style == Style.ROW ? 1.018f : 1.038f);
+                targetScale = style == Style.CARD ? 1.052f : (style == Style.ROW ? 1f : 1.038f);
             }
         }
 
@@ -233,7 +218,6 @@ public final class TvFocusFrame extends FrameLayout {
             animate()
                     .scaleX(targetScale)
                     .scaleY(targetScale)
-                    .translationX(targetTx)
                     .translationY(targetTy)
                     .translationZ(targetZ)
                     .setDuration(dur)
@@ -242,7 +226,6 @@ public final class TvFocusFrame extends FrameLayout {
         } else {
             setScaleX(targetScale);
             setScaleY(targetScale);
-            setTranslationX(targetTx);
             setTranslationY(targetTy);
             setTranslationZ(targetZ);
         }
@@ -281,11 +264,8 @@ public final class TvFocusFrame extends FrameLayout {
         if (focused && invertsChildrenOnFocus()) {
             fillPaint.setColor(theme.focusFillInvert);
             canvas.drawRoundRect(rect, radiusPx, radiusPx, fillPaint);
-        } else if (theme.isAurora() && (primaryAction || (focused && style == Style.BUTTON))) {
-            fillPaint.setShader(focused ? cachedAuroraFillFocused : cachedAuroraFillRest);
-            canvas.drawRoundRect(rect, radiusPx, radiusPx, fillPaint);
-        } else if (focused && style == Style.ROW && !theme.isMonolith()) {
-            fillPaint.setColor(theme.isAurora() ? 0x28FFFFFF : 0x26FFFFFF);
+        } else if (theme.isAurora() && primaryAction) {
+            fillPaint.setShader(cachedAuroraFillRest);
             canvas.drawRoundRect(rect, radiusPx, radiusPx, fillPaint);
         } else if (selectedState) {
             fillPaint.setColor(theme.isMonolith() ? 0xFF22211E : 0x24FFFFFF);
@@ -308,12 +288,17 @@ public final class TvFocusFrame extends FrameLayout {
         if (focused && theme.isObsidian() && style == Style.CARD) {
             sheenPaint.setShader(cachedSheenShader);
             canvas.drawRect(0, 0, w, h, sheenPaint);
-        } else if (theme.isMonolith() && (focused || selectedState)) {
+        } else if (!focused && selectedState && style == Style.BUTTON) {
             accentBarPaint.setColor(theme.accent);
-            float barW = LumaTheme.pxf(getContext(), focused ? 6f : 3f);
+            float mark = Math.min(w * 0.45f, LumaTheme.pxf(getContext(), 42f));
+            float inset = LumaTheme.pxf(getContext(), 4f);
+            canvas.drawRoundRect((w - mark) / 2, h - inset * 2, (w + mark) / 2, h - inset, inset, inset, accentBarPaint);
+        } else if (theme.isMonolith() && focused) {
+            accentBarPaint.setColor(theme.accent);
+            float barW = LumaTheme.pxf(getContext(), 6f);
             if (style == Style.CARD) {
                 canvas.drawRect(0, h - barW, w, h, accentBarPaint);
-            } else {
+            } else if (style == Style.ROW || radiusPx < h * 0.5f) {
                 canvas.drawRect(0, 0, barW, h, accentBarPaint);
             }
         }
@@ -322,7 +307,7 @@ public final class TvFocusFrame extends FrameLayout {
         // 5. Crisp outer rim / focus border
         strokePaint.setShader(null);
         if (focused) {
-            float sw = LumaTheme.pxf(getContext(), theme.isMonolith() ? 2.0f : 2.4f);
+            float sw = LumaTheme.pxf(getContext(), style == Style.CARD ? 4f : 2.4f);
             strokePaint.setStrokeWidth(sw);
             float half = sw * 0.5f;
             rect.set(half, half, w - half, h - half);
@@ -341,12 +326,10 @@ public final class TvFocusFrame extends FrameLayout {
                     canvas.drawRoundRect(rect, radiusPx, radiusPx, strokePaint);
                 }
             }
-        } else if (restingStroke != 0 || selectedState) {
+        } else if (restingStroke != 0) {
             float sw = Math.max(1f, LumaTheme.pxf(getContext(), 1.2f));
             strokePaint.setStrokeWidth(sw);
-            strokePaint.setColor(selectedState
-                    ? (theme.isMonolith() ? theme.accent : (theme.isAurora() ? 0x88818CF8 : 0x66FFFFFF))
-                    : restingStroke);
+            strokePaint.setColor(restingStroke);
             float half = sw * 0.5f;
             rect.set(half, half, w - half, h - half);
             canvas.drawRoundRect(rect, radiusPx, radiusPx, strokePaint);

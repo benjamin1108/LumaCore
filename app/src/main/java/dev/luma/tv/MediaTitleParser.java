@@ -22,6 +22,7 @@ public final class MediaTitleParser {
         public final int episodeNumber;
         public final String subtitleQuery;
         public final List<String> specs;
+        final String releaseSuffix;
 
         Info(
                 String rawName,
@@ -31,7 +32,8 @@ public final class MediaTitleParser {
                 int seasonNumber,
                 int episodeNumber,
                 String subtitleQuery,
-                List<String> specs) {
+                List<String> specs,
+                String releaseSuffix) {
             this.rawName = rawName;
             this.cleanTitle = cleanTitle;
             this.year = year;
@@ -40,6 +42,7 @@ public final class MediaTitleParser {
             this.episodeNumber = episodeNumber;
             this.subtitleQuery = subtitleQuery;
             this.specs = Collections.unmodifiableList(specs);
+            this.releaseSuffix = releaseSuffix;
         }
     }
 
@@ -59,22 +62,22 @@ public final class MediaTitleParser {
             Pattern.compile("(?i)(?:^|[.\\s_\\-\\[\\(])("
                     + "2160p|1080p|720p|480p|4k|8k|uhd|fhd|"
                     + "bluray|blu-ray|remux|web-dl|webdl|webrip|hdrip|bdrip|dvdrip|hdtv|"
-                    + "x264|x265|h264|h265|hevc|avc|av1|10bit|hdr10\\+?|hdr|dv|dovi|dolby|"
+                    + "x264|x265|h264|h265|hevc|avc|av1|10bit|hdr10(?:\\+|[ ._-]?plus)?|hdr|dv|dovi|dolby|"
                     + "atmos|truehd|dts-hd|dts|ddp5|aac|flac|imax|extended|proper|repack"
                     + ")(?:$|[.\\s_\\-\\]\\)])");
 
     private static final Pattern SPEC_4K = Pattern.compile("(?i)(^|[.\\s_\\-\\[\\(])(2160p|4k|uhd)($|[.\\s_\\-\\]\\)])");
     private static final Pattern SPEC_1080 = Pattern.compile("(?i)(^|[.\\s_\\-\\[\\(])(1080p|fhd)($|[.\\s_\\-\\]\\)])");
     private static final Pattern SPEC_DV = Pattern.compile("(?i)(^|[.\\s_\\-\\[\\(])(dv|dovi|dolby[.\\s_-]?vision)($|[.\\s_\\-\\]\\)])");
-    private static final Pattern SPEC_HDR = Pattern.compile("(?i)(^|[.\\s_\\-\\[\\(])(hdr10\\+|hdr10|hdr|hlg)($|[.\\s_\\-\\]\\)])");
-    private static final Pattern SPEC_ATMOS = Pattern.compile("(?i)(^|[.\\s_\\-\\[\\(])(atmos|truehd|ddp5\\.1|dts[.\\s_-]?hd)($|[.\\s_\\-\\]\\)])");
-    private static final Pattern SPEC_REMUX = Pattern.compile("(?i)(^|[.\\s_\\-\\[\\(])(remux|bluray|blu-ray)($|[.\\s_\\-\\]\\)])");
+    private static final Pattern SPEC_HDR = Pattern.compile("(?i)(^|[.\\s_\\-\\[\\(])(hdr10(?:\\+|[ ._-]?plus)?|hdr|hlg)($|[.\\s_\\-\\]\\)])");
+    private static final Pattern SPEC_ATMOS = Pattern.compile("(?i)(^|[.\\s_\\-\\[\\(])atmos($|[.\\s_\\-\\]\\)])");
+    private static final Pattern SPEC_REMUX = Pattern.compile("(?i)(^|[.\\s_\\-\\[\\(])remux($|[.\\s_\\-\\]\\)])");
 
     private MediaTitleParser() {}
 
     public static Info parse(String raw) {
         if (raw == null || raw.trim().isEmpty()) {
-            return new Info("", "", "", "", 0, 0, "", Collections.emptyList());
+            return new Info("", "", "", "", 0, 0, "", Collections.emptyList(), "");
         }
         String working = raw.trim();
         working = EXT_PATTERN.matcher(working).replaceFirst("");
@@ -146,7 +149,8 @@ public final class MediaTitleParser {
         if (SPEC_ATMOS.matcher(raw).find()) specs.add("Atmos");
         if (SPEC_REMUX.matcher(raw).find()) specs.add("REMUX");
 
-        return new Info(raw, core, year, epBadge, season, episode, subQuery.toString().trim(), specs);
+        return new Info(raw, core, year, epBadge, season, episode, subQuery.toString().trim(), specs,
+                working.substring(earliestCut));
     }
 
     private static int safeInt(String s) {

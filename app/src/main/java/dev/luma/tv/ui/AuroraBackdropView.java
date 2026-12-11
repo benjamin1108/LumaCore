@@ -79,7 +79,7 @@ public final class AuroraBackdropView extends View {
 
         if (theme.isMonolith()) {
             c.drawColor(theme.bgPrimary);
-            gridPaint.setColor(0x14ECEAE4);
+            gridPaint.setColor(0x08ECEAE4);
             float marginX = w * (96f / 1920f);
             float usableW = w - marginX * 2f;
             // Subtle 4-column Swiss architectural guide lines
