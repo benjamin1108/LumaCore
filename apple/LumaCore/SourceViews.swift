@@ -94,7 +94,9 @@ struct SourceEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var name: String
     @State private var address: String
-    @State private var username = "", password = "", error = ""
+    @State private var username = ""
+    @State private var password = ""
+    @State private var error = ""
     private let kind: SourceKind
     init(draft: SourceDraft) {
         kind = draft.kind
@@ -144,7 +146,8 @@ struct SourceEditor: View {
 private struct TokenEditor: View {
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.dismiss) private var dismiss
-    @State private var input = "", error = ""
+    @State private var input = ""
+    @State private var error = ""
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 18) {
