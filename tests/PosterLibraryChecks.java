@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.database.DatabaseErrorHandler;
+import android.database.sqlite.SQLiteDatabase;
 import android.os.CancellationSignal;
 import java.io.File;
 import java.io.IOException;
@@ -42,6 +44,10 @@ public final class PosterLibraryChecks {
             }
             @Override public Context getApplicationContext() { return this; }
             @Override public File getDatabasePath(String name) { return new File(dir, name); }
+            @Override public SQLiteDatabase openOrCreateDatabase(String name, int mode,
+                    SQLiteDatabase.CursorFactory factory, DatabaseErrorHandler errors) {
+                return SQLiteDatabase.openOrCreateDatabase(getDatabasePath(name).getPath(), factory, errors);
+            }
             @Override public String getPackageName() { return "dev.luma.tv"; }
         };
         PosterLibrary.Folder root = new PosterLibrary.Folder("local", "local", "/fixture", "影视");
