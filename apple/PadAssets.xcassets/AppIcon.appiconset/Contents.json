@@ -1,0 +1,14 @@
+{
+    "images":  [
+                   {
+                       "size":  "1024x1024",
+                       "platform":  "ios",
+                       "filename":  "Luma.png",
+                       "idiom":  "universal"
+                   }
+               ],
+    "info":  {
+                 "author":  "xcode",
+                 "version":  1
+             }
+}

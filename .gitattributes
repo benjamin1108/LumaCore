@@ -1,0 +1,2 @@
+apple/*.sh text eol=lf
+apple/Tests/*.py text eol=lf

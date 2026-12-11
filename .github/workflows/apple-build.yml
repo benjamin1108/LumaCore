@@ -1,0 +1,37 @@
+name: Build Apple apps
+"on":
+  workflow_dispatch:
+    inputs:
+      platform:
+        type: choice
+        description: Apple targets
+        default: both
+        options: [both, ipad, tv]
+      destination:
+        type: choice
+        description: Apple SDKs
+        default: device
+        options: [device, simulator, both]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exercise real WebDAV and M3U sources
+        run: bash apple/check.sh
+      - name: Build and validate application bundles
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          DESTINATION: ${{ inputs.destination }}
+        run: bash apple/build.sh "$PLATFORM" "$DESTINATION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LumaCore-Apple-${{ inputs.platform }}-${{ inputs.destination }}
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            build/apple/*.app.zip
+            build/apple/SHA256SUMS-*.txt
