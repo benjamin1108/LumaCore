@@ -2,6 +2,7 @@ package dev.luma.tv;
 
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.TrackGroup;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.Tracks;
@@ -23,6 +24,25 @@ final class AudioTrackChecks {
     }
 
     static void run() {
+        for (String mime : new String[]{MimeTypes.AUDIO_TRUEHD, MimeTypes.AUDIO_AC3, MimeTypes.AUDIO_E_AC3,
+                MimeTypes.AUDIO_E_AC3_JOC, MimeTypes.AUDIO_DTS_HD, MimeTypes.AUDIO_AAC, MimeTypes.AUDIO_RAW}) {
+            if (AudioTracks.requireDecoder(mime, false, false)
+                    || AudioTracks.requireDecoder(mime, false, true) != MimeTypes.AUDIO_TRUEHD.equals(mime)
+                    || AudioTracks.requireDecoder(mime, true, false) == MimeTypes.AUDIO_RAW.equals(mime))
+                throw new AssertionError("wrong audio path for " + mime);
+        }
+        Format lossless = new Format.Builder().setSampleMimeType(MimeTypes.AUDIO_TRUEHD)
+                .setLanguage("en").setChannelCount(8).build();
+        TrackGroup film = new TrackGroup("original", lossless);
+        Tracks.Group selected = new Tracks.Group(film, false, new int[]{C.FORMAT_HANDLED}, new boolean[]{true});
+        Tracks.Group unavailable = new Tracks.Group(film, false, new int[]{C.FORMAT_UNSUPPORTED_TYPE}, new boolean[]{false});
+        Tracks originalMix = new Tracks(Arrays.asList(selected, track("2", "eng", "Other", false, true)));
+        Tracks failed = new Tracks(Arrays.asList(unavailable, track("2", "eng", "Other", true, true)));
+        if (!new TrackSelectionOverride(film, 0).equals(AudioTracks.selectedTrueHd(originalMix))
+                || AudioTracks.missingTrueHdDecoder(originalMix)
+                || AudioTracks.selectedTrueHd(failed) != null || !AudioTracks.missingTrueHdDecoder(failed)
+                || AudioTracks.missingTrueHdDecoder(Tracks.EMPTY)) throw new AssertionError("TrueHD fallback");
+        System.out.println("PASS opt-in TrueHD PCM, native DD+ / DTS, speed decoding and missing decoder fallback");
         Tracks.Group zh = track("1", "zho", "国语", true, true);
         Tracks.Group en = track("2", "eng", "English", false, true);
         Tracks.Group it = track("3", "ita", "Italiano", false, true);

@@ -7,7 +7,6 @@ import android.text.TextUtils;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
-import androidx.media3.common.MimeTypes;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultDataSource;
@@ -37,12 +36,12 @@ public final class LumaPlayerFactory {
 
     public static ExoPlayer create(
             Context context, Uri mediaUri, String driveId, String userAgent, boolean parallel) {
-        return create(context, mediaUri, driveId, userAgent, parallel, false, new EmbeddedSubtitleTimeline());
+        return create(context, mediaUri, driveId, userAgent, parallel, false, false, new EmbeddedSubtitleTimeline());
     }
 
     static ExoPlayer create(
             Context context, Uri mediaUri, String driveId, String userAgent, boolean parallel, boolean pcmOnly,
-            EmbeddedSubtitleTimeline timeline) {
+            boolean trueHdPcm, EmbeddedSubtitleTimeline timeline) {
         String effectiveUa = TextUtils.isEmpty(userAgent) ? "LumaCore/1.0" : userAgent;
         String scheme = mediaUri == null ? "" : mediaUri.getScheme();
         boolean isHttp = "https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme);
@@ -66,7 +65,8 @@ public final class LumaPlayerFactory {
                 }
             });
         }
-        DefaultRenderersFactory renderers = pcmOnly ? new PcmRenderersFactory(context) : new DefaultRenderersFactory(context);
+        DefaultRenderersFactory renderers = pcmOnly || trueHdPcm
+                ? new DecodingRenderersFactory(context, pcmOnly, trueHdPcm) : new DefaultRenderersFactory(context);
         renderers.setEnableDecoderFallback(true);
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
                 .setBufferDurationsMs(15_000, 50_000, 1_500, 2_500)
@@ -86,10 +86,13 @@ public final class LumaPlayerFactory {
         return player;
     }
 
-    /** Sonic processes decoded integer PCM. Suppress compressed passthrough/offload only on this path. */
-    private static final class PcmRenderersFactory extends DefaultRenderersFactory {
-        PcmRenderersFactory(Context context) {
+    /** Keep normal HDMI output for codecs outside the requested decode policy. */
+    private static final class DecodingRenderersFactory extends DefaultRenderersFactory {
+        private final boolean forSpeed, trueHdPcm;
+        DecodingRenderersFactory(Context context, boolean forSpeed, boolean trueHdPcm) {
             super(context);
+            this.forSpeed = forSpeed;
+            this.trueHdPcm = trueHdPcm;
         }
 
         @Override
@@ -115,13 +118,14 @@ public final class LumaPlayerFactory {
 
                 @Override
                 public int getFormatSupport(Format format) {
-                    return MimeTypes.AUDIO_RAW.equals(format.sampleMimeType)
-                            ? super.getFormatSupport(format) : AudioSink.SINK_FORMAT_UNSUPPORTED;
+                    return AudioTracks.requireDecoder(format.sampleMimeType, forSpeed, trueHdPcm)
+                            ? AudioSink.SINK_FORMAT_UNSUPPORTED : super.getFormatSupport(format);
                 }
 
                 @Override
                 public AudioOffloadSupport getFormatOffloadSupport(Format format) {
-                    return AudioOffloadSupport.DEFAULT_UNSUPPORTED;
+                    return AudioTracks.requireDecoder(format.sampleMimeType, forSpeed, trueHdPcm)
+                            ? AudioOffloadSupport.DEFAULT_UNSUPPORTED : super.getFormatOffloadSupport(format);
                 }
             };
         }

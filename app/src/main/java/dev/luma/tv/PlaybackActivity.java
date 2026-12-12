@@ -23,6 +23,7 @@ import androidx.annotation.NonNull;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Player;
@@ -186,6 +187,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private boolean subtitlesDisabled = false;
     private float currentSpeed = 1.0f;
     private boolean pcmOnlyPlayer, stretchableOutput;
+    private boolean trueHdPcm;
+    private int audioOutput = C.ENCODING_INVALID;
     private TrackSelectionOverride nativeAudioOverride;
     private String audioFileKey = "", originalLanguage = "";
     private JSONObject rememberedAudio;
@@ -1155,6 +1158,27 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         startExoPlayerWithCurrentUri();
     }
 
+    private void rememberTrueHdPcm(boolean enabled) {
+        trueHdPcm = enabled;
+        if (castMode || audioFileKey.isEmpty()) return;
+        android.content.SharedPreferences.Editor prefs = getSharedPreferences("truehd-pcm", MODE_PRIVATE).edit();
+        if (enabled) prefs.putBoolean(audioFileKey, true);
+        else prefs.remove(audioFileKey);
+        prefs.apply();
+    }
+
+    private void restoreTrueHdOutput(ExoPlayer started) {
+        // Retry once with the original output policy. A callback from an old
+        // episode must not restart playback or change the new episode's choice.
+        LumaApp.MAIN.post(() -> {
+            if (player != started || !trueHdPcm || pcmOnlyPlayer || isFinishing() || isDestroyed()) return;
+            rememberTrueHdPcm(false);
+            pendingStartPositionMs = Math.max(0L, started.getCurrentPosition());
+            startExoPlayerWithCurrentUri();
+            TvNotice.show(this, "本机无法解码此音轨，已恢复自动输出");
+        });
+    }
+
     private void ensureSpeedAudio(ExoPlayer started, Tracks tracks) {
         if (!pcmOnlyPlayer || !tracks.containsType(C.TRACK_TYPE_AUDIO) || tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
                 || started.getTrackSelectionParameters().disabledTrackTypes.contains(C.TRACK_TYPE_AUDIO)) return;
@@ -1185,6 +1209,10 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     }
 
     private void startExoPlayerWithCurrentUri() {
+        startExoPlayerWithCurrentUri(null);
+    }
+
+    private void startExoPlayerWithCurrentUri(TrackSelectionOverride keepAudio) {
         boolean playWhenReady = player == null || player.getPlayWhenReady();
         TrackSelectionParameters previousTracks = player == null ? null : player.getTrackSelectionParameters();
         releasePlayer();
@@ -1197,14 +1225,16 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         Uri uri = Uri.parse(mediaUriString);
         pcmOnlyPlayer = currentSpeed != 1f;
         stretchableOutput = false;
+        audioOutput = C.ENCODING_INVALID;
         final EmbeddedSubtitleTimeline timeline = embeddedTimeline;
-        player = LumaPlayerFactory.create(this, uri, driveId, userAgent, parallelStream, pcmOnlyPlayer, timeline);
+        player = LumaPlayerFactory.create(this, uri, driveId, userAgent, parallelStream, pcmOnlyPlayer, trueHdPcm, timeline);
         if (previousTracks != null) {
             TrackSelectionParameters.Builder tracks = previousTracks.buildUpon();
             if (!pcmOnlyPlayer && nativeAudioOverride != null) {
                 tracks.setOverrideForType(nativeAudioOverride);
                 nativeAudioOverride = null;
             }
+            if (keepAudio != null) tracks.setOverrideForType(keepAudio);
             player.setTrackSelectionParameters(tracks.build());
         } else {
             String preferred = rememberedAudio == null ? "" : rememberedAudio.optString("language");
@@ -1217,14 +1247,33 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             @Override
             public void onAudioTrackInitialized(EventTime time, AudioSink.AudioTrackConfig config) {
                 if (player != started) return;
+                audioOutput = config.encoding;
                 stretchableOutput = config.encoding == C.ENCODING_PCM_16BIT && !config.offload && !config.tunneling;
-                android.util.Log.d("LumaAudio", "encoding=" + config.encoding + " offload=" + config.offload
+                android.util.Log.d("LumaAudio", "encoding=" + config.encoding + " rate=" + config.sampleRate
+                        + " mask=" + config.channelConfig + " buffer=" + config.bufferSize + " offload=" + config.offload
                         + " tunneling=" + config.tunneling + " speed=" + currentSpeed);
+                extractLiveTrackSpecs();
                 if (!stretchableOutput && !pcmOnlyPlayer && currentSpeed != 1f) {
                     LumaApp.MAIN.post(() -> {
                         if (player == started && !stretchableOutput && currentSpeed != 1f) rebuildForSpeed();
                     });
                 }
+            }
+
+            @Override public void onAudioUnderrun(EventTime time, int bytes, long bufferMs, long elapsedMs) {
+                if (player == started) android.util.Log.w("LumaAudio", "underrun encoding=" + audioOutput
+                        + " positionMs=" + time.currentPlaybackPositionMs + " bufferedMs=" + time.totalBufferedDurationMs
+                        + " sinceFeedMs=" + elapsedMs + " bufferBytes=" + bytes);
+            }
+
+            @Override public void onAudioSinkError(EventTime time, Exception error) {
+                if (player == started) android.util.Log.w("LumaAudio", "sink=" + error.getClass().getSimpleName()
+                        + " positionMs=" + time.currentPlaybackPositionMs + " encoding=" + audioOutput);
+            }
+
+            @Override public void onAudioTrackReleased(EventTime time, AudioSink.AudioTrackConfig config) {
+                if (player == started) android.util.Log.d("LumaAudio", "released encoding=" + config.encoding
+                        + " positionMs=" + time.currentPlaybackPositionMs);
             }
         });
         reapplyEmbeddedChoice = activeEmbeddedChoice != null;
@@ -1292,6 +1341,10 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             @Override
             public void onTracksChanged(@NonNull Tracks tracks) {
                 if (started != player) return;
+                if (trueHdPcm && !pcmOnlyPlayer && AudioTracks.missingTrueHdDecoder(tracks)) {
+                    restoreTrueHdOutput(started);
+                    return;
+                }
                 applyAudioChoice(started, tracks);
                 extractLiveTrackSpecs();
                 ensureSpeedAudio(started, tracks);
@@ -1306,17 +1359,19 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
             @Override
             public void onPlayerError(@NonNull PlaybackException error) {
-                if (player != null && player.getCurrentPosition() > 0) {
+                if (started != player) return;
+                if (player.getCurrentPosition() > 0) {
                     pendingStartPositionMs = player.getCurrentPosition();
                 }
-                if (pcmOnlyPlayer) {
-                    Format failedFormat = error instanceof ExoPlaybackException ? ((ExoPlaybackException) error).rendererFormat : null;
-                    if ((failedFormat != null && androidx.media3.common.MimeTypes.isAudio(failedFormat.sampleMimeType))
-                            || error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
-                            || error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED) {
-                        returnToNativeAudio(started);
-                        return;
-                    }
+                Format failedFormat = error instanceof ExoPlaybackException ? ((ExoPlaybackException) error).rendererFormat : null;
+                if (failedFormat != null && MimeTypes.isAudio(failedFormat.sampleMimeType)
+                        || error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED
+                        || error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED) {
+                    if (pcmOnlyPlayer) returnToNativeAudio(started);
+                    else if (trueHdPcm && (failedFormat != null && MimeTypes.AUDIO_TRUEHD.equals(failedFormat.sampleMimeType)
+                            || AudioTracks.selectedTrueHd(started.getCurrentTracks()) != null)) restoreTrueHdOutput(started);
+                    else showPlaybackError(playbackErrorText(error));
+                    return;
                 }
                 // Automatic expired cloud CDN link recovery!
                 if (isCloudDrive() && !DiscPlayback.isDisc(uri) && !TextUtils.isEmpty(fileId) && !retriedExpiredUrl) {
@@ -1666,6 +1721,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         audioFileKey = subtitleMovieKey.isEmpty() || isCloudDrive() && scope.isEmpty() ? ""
                 : SubtitleMemory.digest(scope + "/" + subtitleMovieKey);
         String saved = getSharedPreferences("audio-tracks", MODE_PRIVATE).getString(audioFileKey, null);
+        trueHdPcm = !castMode && !audioFileKey.isEmpty()
+                && getSharedPreferences("truehd-pcm", MODE_PRIVATE).getBoolean(audioFileKey, false);
         try { rememberedAudio = saved == null ? null : new JSONObject(saved); }
         catch (org.json.JSONException invalid) { rememberedAudio = null; }
         originalLanguage = currentMediaIntent.getStringExtra("originalLanguage");
@@ -2378,7 +2435,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         List<String> tags = new ArrayList<>(3);
         if (f.sampleMimeType != null) {
             String m = f.sampleMimeType.toLowerCase(Locale.ROOT);
-            if (m.contains("true-hd")) tags.add("TrueHD Atmos");
+            if (MimeTypes.AUDIO_TRUEHD.equals(m)) tags.add("Dolby TrueHD");
+            else if (MimeTypes.AUDIO_E_AC3_JOC.equals(m)) tags.add("Dolby Digital Plus · Atmos");
             else if (m.contains("eac3")) tags.add("Dolby E-AC3");
             else if (m.contains("ac3")) tags.add("AC3");
             else if (m.contains("dts")) tags.add("DTS");
@@ -2416,6 +2474,11 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                     liveVideoSpec = f.width + "×" + f.height + (codec.isEmpty() ? "" : " " + codec);
                 } else if (g.getType() == C.TRACK_TYPE_AUDIO) {
                     liveAudioSpec = formatTrackDetail(f, C.TRACK_TYPE_AUDIO);
+                    if (MimeTypes.AUDIO_TRUEHD.equals(f.sampleMimeType)) {
+                        if (audioOutput == C.ENCODING_DOLBY_TRUEHD) liveAudioSpec += " · 直通";
+                        else if (audioOutput == C.ENCODING_PCM_16BIT || audioOutput == C.ENCODING_PCM_FLOAT)
+                            liveAudioSpec += " · PCM 输出";
+                    }
                 }
             }
         }
@@ -2795,6 +2858,25 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             });
             drawerBodyHost.addView(r);
             if (a.selected) focus = r;
+        }
+        if (player != null && !castMode && !audioFileKey.isEmpty()
+                && AudioTracks.selectedTrueHd(player.getCurrentTracks()) != null) {
+            addDrawerSectionLabel("本文件的声音输出");
+            TvFocusFrame compatibility = TvPreferenceRow.toggle(this, theme, "TrueHD 兼容模式",
+                    "反复断音时可开启。保留原音轨，改由本机解码为 PCM，不再传送 Atmos。", trueHdPcm,
+                    (button, checked) -> {
+                        if (player == null || checked == trueHdPcm) return;
+                        TrackSelectionOverride keep = AudioTracks.selectedTrueHd(player.getCurrentTracks());
+                        if (keep == null) return;
+                        rememberTrueHdPcm(checked);
+                        if (pcmOnlyPlayer) {
+                            TvNotice.show(this, "倍速播放已使用 PCM，设置将在恢复原速后生效");
+                            return;
+                        }
+                        pendingStartPositionMs = Math.max(0, player.getCurrentPosition());
+                        startExoPlayerWithCurrentUri(keep);
+                    });
+            drawerBodyHost.addView(compatibility);
         }
         return focus;
     }

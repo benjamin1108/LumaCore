@@ -2,6 +2,7 @@ package dev.luma.tv;
 
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.TrackGroup;
 import androidx.media3.common.TrackSelectionOverride;
 import androidx.media3.common.Tracks;
@@ -13,6 +14,37 @@ import org.json.JSONObject;
 /** Remembers the sound mix independently of stream ordering and freshly signed playback URLs. */
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 final class AudioTracks {
+    // Speed changes need PCM for all codecs. A user-requested TrueHD workaround
+    // applies only to that codec, including on files with a DD+ alternative.
+    static boolean requireDecoder(String mime, boolean forSpeed, boolean trueHdPcm) {
+        if (MimeTypes.AUDIO_RAW.equals(mime)) return false;
+        return forSpeed || trueHdPcm && MimeTypes.AUDIO_TRUEHD.equals(mime);
+    }
+
+    static TrackSelectionOverride selectedTrueHd(Tracks tracks) {
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
+            for (int i = 0; i < group.length; i++) {
+                if (group.isTrackSelected(i) && MimeTypes.AUDIO_TRUEHD.equals(group.getTrackFormat(i).sampleMimeType))
+                    return new TrackSelectionOverride(group.getMediaTrackGroup(), i);
+            }
+        }
+        return null;
+    }
+
+    static boolean missingTrueHdDecoder(Tracks tracks) {
+        boolean found = false;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() != C.TRACK_TYPE_AUDIO) continue;
+            for (int i = 0; i < group.length; i++) {
+                if (!MimeTypes.AUDIO_TRUEHD.equals(group.getTrackFormat(i).sampleMimeType)) continue;
+                if (group.isTrackSupported(i)) return false;
+                found = true;
+            }
+        }
+        return found;
+    }
+
     private static final Pattern COMMENTARY = Pattern.compile("(?iu)commentary|director.s comments|评论|評論|讲评|講評");
     private static final Pattern DESCRIPTION = Pattern.compile("(?iu)audio desc|descriptive audio|口述影像|无障碍|無障礙|视障|視障");
     private static final Pattern ORIGINAL = Pattern.compile("(?iu)\\boriginal\\b|原声|原聲|原音|原版");
