@@ -13,29 +13,42 @@ import dev.luma.tv.ui.LumaTheme;
 final class PosterGrid extends RecyclerView {
     static final int COLUMNS = 9;
     private static final int ROWS = 2;
+    private final int columns;
     private final GridLayoutManager layout;
     private int rowHeight;
+    private int initialPosition = NO_POSITION, initialSlot;
     private int preferredColumn = -1;
     private int lastDirection;
     private long lastStep;
     private int navigation;
     private long lastInput;
 
-    PosterGrid(Context context) {
+    PosterGrid(Context context) { this(context, COLUMNS); }
+
+    PosterGrid(Context context, int columns) {
         super(context);
-        layout = new GridLayoutManager(context, COLUMNS);
+        this.columns = columns;
+        layout = new GridLayoutManager(context, columns);
         setLayoutManager(layout);
         setOverScrollMode(OVER_SCROLL_NEVER);
         setItemAnimator(null);
+        // Reversing direction can reuse a complete row with its bound bitmaps.
+        setItemViewCacheSize(columns);
+        getRecycledViewPool().setMaxRecycledViews(0, columns);
         setDescendantFocusability(FOCUS_AFTER_DESCENDANTS);
         setFocusable(false);
     }
 
     @Override protected void onMeasure(int widthSpec, int heightSpec) {
         rowHeight = Math.max(1, MeasureSpec.getSize(heightSpec) / ROWS);
+        if (initialPosition != NO_POSITION && rowHeight > 1) {
+            positionRow(initialPosition, initialSlot);
+            initialPosition = NO_POSITION;
+        }
         super.onMeasure(widthSpec, heightSpec);
     }
 
+    int rowHeight() { return rowHeight; }
     int navigation() { return navigation; }
     boolean navigating() {
         return hasFocus() && android.os.SystemClock.uptimeMillis() - lastInput < 150;
@@ -46,10 +59,14 @@ final class PosterGrid extends RecyclerView {
     }
 
     static int next(int position, int count, int direction, int column) {
-        int row = position / COLUMNS + direction;
+        return next(position, count, direction, column, COLUMNS);
+    }
+
+    static int next(int position, int count, int direction, int column, int columns) {
+        int row = position / columns + direction;
         if (row < 0) return NO_POSITION;  // Let Android find the filter strip.
-        if (row * COLUMNS >= count) return position;
-        return Math.min(row * COLUMNS + column, count - 1);
+        if (row * columns >= count) return position;
+        return Math.min(row * columns + column, count - 1);
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
@@ -57,18 +74,26 @@ final class PosterGrid extends RecyclerView {
         if (event.getAction() != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event);
         navigation++;
         lastInput = android.os.SystemClock.uptimeMillis();
-        if (key != KeyEvent.KEYCODE_DPAD_DOWN && key != KeyEvent.KEYCODE_DPAD_UP) {
-            preferredColumn = -1;
+        boolean vertical = key == KeyEvent.KEYCODE_DPAD_DOWN || key == KeyEvent.KEYCODE_DPAD_UP;
+        if (!vertical) preferredColumn = -1;
+        if (!vertical && key != KeyEvent.KEYCODE_DPAD_LEFT && key != KeyEvent.KEYCODE_DPAD_RIGHT)
             return super.dispatchKeyEvent(event);
-        }
         View item = getFocusedChild();
         if (item == null || getAdapter() == null) return super.dispatchKeyEvent(event);
         int position = getChildAdapterPosition(item);
         if (position == NO_POSITION || isComputingLayout()) return true;
+        if (!vertical) {
+            int adjacent = position + (key == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1);
+            if (adjacent < 0 || adjacent / columns != position / columns
+                    || adjacent >= getAdapter().getItemCount()) return true;
+            ViewHolder holder = findViewHolderForAdapterPosition(adjacent);
+            if (holder != null && holder.itemView.requestFocus()) return true;
+            return super.dispatchKeyEvent(event);
+        }
         int dir = key == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : -1;
         int count = getAdapter().getItemCount();
-        if (position != count - 1 || preferredColumn < position % COLUMNS) preferredColumn = position % COLUMNS;
-        int target = next(position, count, dir, preferredColumn);
+        if (position != count - 1 || preferredColumn < position % columns) preferredColumn = position % columns;
+        int target = next(position, count, dir, preferredColumn, columns);
         if (target == NO_POSITION) {
             preferredColumn = -1;
             return super.dispatchKeyEvent(event);
@@ -95,10 +120,19 @@ final class PosterGrid extends RecyclerView {
         return item != null && item.getTop() >= rowHeight / 2 ? 1 : 0;
     }
 
+    void positionRow(int position, int slot) {
+        if (rowHeight == 0) {
+            initialPosition = position;
+            initialSlot = slot;
+            return;
+        }
+        layout.scrollToPositionWithOffset(position, position < columns ? 0 : slot * rowHeight);
+    }
+
     void reveal(int position, int slot) {
         int ticket = ++navigation;
         stopScroll();
-        layout.scrollToPositionWithOffset(position, position < COLUMNS ? 0 : slot * rowHeight);
+        positionRow(position, slot);
         getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
             @Override public boolean onPreDraw() {
                 getViewTreeObserver().removeOnPreDrawListener(this);

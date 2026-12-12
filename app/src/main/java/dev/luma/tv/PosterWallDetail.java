@@ -39,7 +39,7 @@ final class PosterWallDetail {
         // Keep the heading anchored when a version has fewer badges or no synopsis.
         content.setGravity(Gravity.TOP | Gravity.START);
         content.setPadding(wall.px(52), wall.px(32), wall.px(40), wall.px(38));
-        wall.root.addView(content, new FrameLayout.LayoutParams(FULL, FULL));
+        wall.overlay.addView(content, new FrameLayout.LayoutParams(FULL, FULL));
         line(content, PosterWallTitle.join("   ·   ", title.series ? "剧集" : "电影", title.value("collection"),
                 title.files.size() > 1 ? title.editions() : "", title.sources()), 24, 1, 0, theme.textSecondary);
         wall.titleArt(content, title.name(), title.value("logo"), 76, 124);
@@ -124,7 +124,7 @@ final class PosterWallDetail {
         LinearLayout panel = wall.column();
         panel.setPadding(wall.px(34), wall.px(12), wall.px(34), wall.px(12));
         panel.setBackgroundColor(theme.bgSecondary);
-        wall.root.addView(panel, new FrameLayout.LayoutParams(FULL, FULL));
+        wall.overlay.addView(panel, new FrameLayout.LayoutParams(FULL, FULL));
         LinearLayout heading = actions();
         heading.addView(wall.button("‹  返回影片", "return", wall::onBack), wall.buttonParams());
         heading.addView(wall.text(title.name(), 34, theme.textPrimary));

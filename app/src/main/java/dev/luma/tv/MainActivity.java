@@ -3,17 +3,20 @@ package dev.luma.tv;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
 import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
+import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -29,7 +32,6 @@ import dev.luma.tv.ui.LumaTheme;
 import dev.luma.tv.ui.TvDialogs;
 import dev.luma.tv.ui.TvFocusFrame;
 import dev.luma.tv.ui.TvNotice;
-import dev.luma.tv.ui.TvProgressBar;
 import dev.luma.tv.ui.TvPreferenceRow;
 import java.io.File;
 import java.text.SimpleDateFormat;
@@ -62,6 +64,15 @@ public final class MainActivity extends Activity implements CastSession.Listener
     private TextView tvNetStatus;
     private FrameLayout contentHost;
     private FrameLayout wallBackdropHost;
+    private FrameLayout historyBackdropHost;
+    private WatchSpotlight spotlight;
+    private boolean checkingLastPlay;
+    private JSONObject pendingResume;
+    private boolean returningFromPlayer;
+    private boolean readingHistory;
+    private PosterGrid historyGrid;
+    private int transition;
+    private int launchTicket;
     private PosterWall posterWall;
     private int wallAccounts;
     private boolean wallNeedsRefresh;
@@ -70,6 +81,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
     private boolean foreground = false;
     private boolean skipFirstResumeRender = false;
     private int historyLaunchGeneration;
+    private int navigation;
 
     private final Runnable clockTicker = new Runnable() {
         @Override
@@ -86,12 +98,19 @@ public final class MainActivity extends Activity implements CastSession.Listener
         LumaTheme.configureWindow(this);
         skipFirstResumeRender = true;
         rebuildShell(TAB_HOME, true);
+        if (savedInstanceState == null) offerLastPlay();
         checkProviderImport();
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (Intent.ACTION_MAIN.equals(intent.getAction())) {
+            returningFromPlayer = false;
+            if (activeTab != TAB_HOME) switchTab(TAB_HOME, true);
+            if (posterWall != null) posterWall.leaveOverlay();
+            offerLastPlay();
+        }
         checkProviderImport();
     }
 
@@ -118,6 +137,11 @@ public final class MainActivity extends Activity implements CastSession.Listener
             skipFirstResumeRender = false;
             return;
         }
+        // Keep the last frame of the launcher intact until the player has
+        // actually left the screen. onPause still participates in its entrance.
+        boolean focusGallery = returningFromPlayer && activeTab == TAB_HOME;
+        returningFromPlayer = false;
+        if (focusGallery) dismissSpotlight();
         // If theme changed externally or history/login updated in child screen, refresh active tab cleanly
         String currentThemeId = CinemaPrefs.themeId(this);
         if (theme == null || !theme.kind.id.equals(currentThemeId)) {
@@ -125,6 +149,8 @@ public final class MainActivity extends Activity implements CastSession.Listener
         } else {
             refreshActiveTab();
         }
+        if (focusGallery && posterWall != null)
+            posterWall.focusContent();
     }
 
     @Override
@@ -154,6 +180,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
     }
 
     private void rebuildShell(int tab, boolean requestInitialBodyFocus) {
+        dismissSpotlight();
         closePosterWall();
         this.activeTab = tab;
         this.theme = LumaTheme.resolve(this);
@@ -169,6 +196,9 @@ public final class MainActivity extends Activity implements CastSession.Listener
         // Only controls belong in the TV safe area. Artwork extends behind the navigation.
         wallBackdropHost = new FrameLayout(this);
         root.addView(wallBackdropHost, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        historyBackdropHost = new FrameLayout(this);
+        root.addView(historyBackdropHost, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         int padX = LumaTheme.px(this, 96);
@@ -334,6 +364,10 @@ public final class MainActivity extends Activity implements CastSession.Listener
     }
 
     private void switchTab(int nextTab, boolean focusBody) {
+        if (activeTab == TAB_HOME && nextTab == TAB_HOME && (checkingLastPlay || spotlight != null)) {
+            browsePosters();
+            return;
+        }
         if (activeTab == nextTab && contentHost.getChildCount() > 0) {
             if (focusBody && activeTab == TAB_HOME && posterWall != null) posterWall.focusContent();
             return;
@@ -400,6 +434,10 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
     private void renderActiveTab(boolean requestInitialFocus, Object previousFocusTag) {
         if (contentHost == null) return;
+        transition++;
+        historyGrid = null;
+        readingHistory = false;
+        dismissSpotlight();
         if (wallAccounts != CloudLogin.accountRevision()) closePosterWall();
         wallBackdropHost.setVisibility(activeTab == TAB_HOME ? View.VISIBLE : View.GONE);
         // Keep the measured rows and their decoded images attached between tabs.
@@ -417,8 +455,10 @@ public final class MainActivity extends Activity implements CastSession.Listener
                 initialFocus = buildLibraryTab();
                 break;
             case TAB_HISTORY:
-                initialFocus = buildHistoryTab();
-                break;
+                readingHistory = true;
+                keepPreviousFrame(430);
+                buildHistoryTab(requestInitialFocus, previousFocusTag);
+                return;
             case TAB_SETTINGS:
                 initialFocus = buildSettingsTab();
                 break;
@@ -448,6 +488,150 @@ public final class MainActivity extends Activity implements CastSession.Listener
             final View target = initialFocus;
             target.post(target::requestFocus);
         }
+    }
+
+    // Consume exactly one launch. Background refreshes never reopen the card.
+    private void offerLastPlay() {
+        dismissSpotlight();
+        if (posterWall == null) return;
+        int ticket = launchTicket;
+        checkingLastPlay = true;
+        posterWall.setCovered(true);
+        wallBackdropHost.setVisibility(View.GONE);
+        keepPreviousFrame(1450);
+        LumaApp.runIo(() -> {
+            JSONObject candidate = null;
+            try {
+                JSONObject row = RecentPlay.atLaunch(CoreBridge.historyAll(this));
+                if (row != null) {
+                    String drive = row.optString("drive"), id = row.optString("fileId");
+                    boolean cloud = CoreBridge.DRIVE_XUNLEI.equals(drive) || CoreBridge.DRIVE_QUARK.equals(drive);
+                    if (!cloud || !id.isEmpty() && !PosterLibrary.removedFromCloud(
+                            this, drive, id, row.optString("fileSpace"))) candidate = row;
+                }
+            } catch (RuntimeException ignored) {
+                // An unavailable history store must never block access to the library.
+            }
+            JSONObject row = candidate;
+            RecentPlay indexed = row == null ? null : RecentPlay.indexed(this, row);
+            Bitmap capture = indexed == null ? null : PosterWallArtwork.get(this).prepareResume(this, indexed);
+            LumaApp.runMain(() -> {
+                if (launchTicket != ticket || posterWall == null || activeTab != TAB_HOME
+                        || isFinishing() || isDestroyed()) return;
+                if (row == null || wallAccounts != CloudLogin.accountRevision()) {
+                    browsePosters();
+                    return;
+                }
+                pendingResume = row;
+                if (indexed != null && indexed.title.meta != null) presentResume(indexed, capture);
+                else if (posterWall.catalogReady()) presentResume(null, null);
+                else contentHost.postDelayed(() -> {
+                    if (ticket == launchTicket) presentResume(indexed, capture);
+                }, 950);
+            });
+        });
+    }
+
+    void onWallPublished(PosterWall sender) {
+        if (posterWall == sender && pendingResume != null) presentResume(null, null);
+    }
+
+    // The launch card is a snapshot. A late catalog update must not replace
+    // an already visible filename, insert a synopsis or move the actions.
+    private void presentResume(RecentPlay indexed, Bitmap capture) {
+        if (pendingResume == null || posterWall == null || activeTab != TAB_HOME || isDestroyed() || isFinishing()) return;
+        if (wallAccounts != CloudLogin.accountRevision()) { browsePosters(); return; }
+        RecentPlay play = indexed != null ? indexed : posterWall.recent(pendingResume);
+        pendingResume = null;
+        checkingLastPlay = false;
+        spotlight = new WatchSpotlight(this, theme, true);
+        historyBackdropHost.addView(spotlight.backdrop);
+        contentHost.addView(spotlight.view);
+        spotlight.bind(play, capture);
+        spotlight.resume.requestFocus();
+        keepPreviousFrame(360);
+    }
+
+    // Keep the last composited frame (or system launch window) while local
+    // data and artwork arrive. No sleeps on the UI thread. Never wait for the
+    // network, a second keystroke, or an operation that has been superseded.
+    private void keepPreviousFrame(int maxMillis) {
+        int ticket = ++transition, input = navigation;
+        long deadline = SystemClock.uptimeMillis() + maxMillis;
+        View root = getWindow().getDecorView();
+        root.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            long artDeadline;
+            @Override public boolean onPreDraw() {
+                long now = SystemClock.uptimeMillis();
+                if (ticket == transition && navigation == input && foreground && now < deadline) {
+                    if (checkingLastPlay || readingHistory || activeTab == TAB_HOME && spotlight == null
+                            && posterWall != null && !posterWall.catalogReady()) return false;
+                    if (artDeadline == 0) artDeadline = Math.min(deadline, now + 360);
+                    if (now < artDeadline && waitingForPictures()) return false;
+                }
+                root.getViewTreeObserver().removeOnPreDrawListener(this);
+                if (ticket == transition && spotlight != null) {
+                    spotlight.finishHeading();
+                    if (navigation == input && spotlight.resume != null && !spotlight.view.hasFocus())
+                        spotlight.resume.requestFocus();
+                }
+                return true;
+            }
+        });
+    }
+
+    private boolean waitingForPictures() {
+        if (spotlight != null && !spotlight.ready()) return true;
+        if (activeTab == TAB_HISTORY && historyGrid != null)
+            return ((HistoryAdapter) historyGrid.getAdapter()).waitingForPictures();
+        return activeTab == TAB_HOME && spotlight == null && posterWall != null && posterWall.waitingForPictures();
+    }
+
+    private void dismissSpotlight() {
+        launchTicket++;
+        checkingLastPlay = false;
+        pendingResume = null;
+        if (spotlight != null) {
+            contentHost.removeView(spotlight.view);
+            historyBackdropHost.removeAllViews();
+            spotlight = null;
+        }
+        if (posterWall != null && activeTab == TAB_HOME) {
+            posterWall.setCovered(false);
+            wallBackdropHost.setVisibility(View.VISIBLE);
+        }
+    }
+
+    void browsePosters() {
+        historyLaunchGeneration++;
+        boolean fromCard = spotlight != null;
+        dismissSpotlight();
+        if (posterWall != null) {
+            posterWall.focusContent();
+            if (fromCard && !posterWall.catalogReady()) keepPreviousFrame(440);
+        }
+    }
+
+    void openHistory() { switchTab(TAB_HISTORY, true); }
+
+    void continueWatching(WatchSpotlight screen) {
+        if (screen == spotlight && screen.current != null) launchHistoryRow(screen.current.row, false);
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            int code = event.getKeyCode();
+            if (code != KeyEvent.KEYCODE_BACK && code != KeyEvent.KEYCODE_ENTER
+                    && code != KeyEvent.KEYCODE_MENU && (code < KeyEvent.KEYCODE_DPAD_UP
+                    || code > KeyEvent.KEYCODE_DPAD_CENTER)) return super.dispatchKeyEvent(event);
+            navigation++;
+            if (checkingLastPlay) {
+                if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) return true;
+                browsePosters();
+                if (code == KeyEvent.KEYCODE_BACK) return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     private void closePosterWall() {
@@ -483,7 +667,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
         });
     }
 
-    private TvFocusFrame createHeroButton(String label, int iconId, boolean primary) {
+    TvFocusFrame createHeroButton(String label, int iconId, boolean primary) {
         TvFocusFrame btn = new TvFocusFrame(this, theme, TvFocusFrame.Style.BUTTON, theme.buttonRadiusPx);
         btn.setTag("action:" + label);
         btn.setPrimaryAction(primary);
@@ -540,73 +724,6 @@ public final class MainActivity extends Activity implements CastSession.Listener
             row.addView(r);
         }
         return row;
-    }
-
-    private TvFocusFrame createHistoryCard(JSONObject row) {
-        String rawTitle = row.optString("title", "未命名影片");
-        MediaTitleParser.Info info = MediaTitleParser.parse(rawTitle);
-        String title = info.cleanTitle.isEmpty() ? rawTitle : info.cleanTitle;
-        String source = CoreBridge.historySourceLabel(row);
-        TvFocusFrame card = new TvFocusFrame(this, theme, TvFocusFrame.Style.CARD, theme.cardRadiusPx);
-        card.setTag("history:" + CoreBridge.historyStableKey(row));
-        card.setPaletteSeed(title);
-        card.setSurfaceColors(theme.isMonolith() ? 0xFF1A1918 : 0xB01A1C24, 0);
-        card.setFocusObserver((f, hasFocus) -> {
-            if (hasFocus) backdrop.transitionToSeed(title);
-        });
-
-        card.addView(new HomeArtworkView(this, theme, title, row, false),
-                new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        int pad = LumaTheme.px(this, 20);
-        content.setPadding(pad, LumaTheme.px(this, 14), pad, LumaTheme.px(this, 16));
-        TextView name = new TextView(this);
-        name.setText(title);
-        name.setTypeface(LumaTheme.TYPE_BOLD);
-        name.setTextColor(theme.textPrimary);
-        name.setMaxLines(2);
-        name.setEllipsize(TextUtils.TruncateAt.END);
-        LumaTheme.applyTextPx(name, this, 31);
-        content.addView(name);
-
-        TextView detail = new TextView(this);
-        detail.setText(info.episodeBadge.isEmpty() ? source : source + "  ·  " + info.episodeBadge);
-        LumaTheme.applyTextPx(detail, this, 21);
-        detail.setTextColor(theme.textSecondary);
-        detail.setPadding(0, LumaTheme.px(this, 5), 0, 0);
-        content.addView(detail);
-        content.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1));
-
-        long duration = row.optLong("duration");
-        long position = Math.max(0L, row.optLong("position"));
-        String status = CoreBridge.historyIsCompleted(row) ? "已看完" : (duration > 0L
-                ? "剩余 " + CoreBridge.formatTime(Math.max(0L, duration - position))
-                : (position > 0L ? "已播 " + CoreBridge.formatTime(position) : "尚未开始"));
-        LinearLayout footer = new LinearLayout(this);
-        footer.setGravity(Gravity.CENTER_VERTICAL);
-        if (duration > 0L) {
-            TvProgressBar progress = new TvProgressBar(this, theme);
-            progress.setRatio(CoreBridge.historyProgressRatio(row));
-            LinearLayout.LayoutParams track = new LinearLayout.LayoutParams(0, LumaTheme.px(this, 5), 1);
-            track.rightMargin = LumaTheme.px(this, 14);
-            footer.addView(progress, track);
-        }
-        TextView remaining = new TextView(this);
-        remaining.setText(status);
-        LumaTheme.applyTextPx(remaining, this, 20);
-        LumaTheme.applyTabularNums(remaining);
-        remaining.setTextColor(theme.textSecondary);
-        footer.addView(remaining);
-        content.addView(footer);
-        card.addView(content, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        card.setOnClickListener(v -> launchHistoryRow(row, false));
-        card.setOnLongClickListener(v -> {
-            showHistoryContextMenu(row);
-            return true;
-        });
-        return card;
     }
 
     // =========================================================================
@@ -849,7 +966,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
     // TAB 2: WATCH HISTORY
     // =========================================================================
 
-    private View buildHistoryTab() {
+    private void buildHistoryTab(boolean requestFocus, Object previousTag) {
         backdrop.transitionToSeed("雾港");
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
@@ -866,13 +983,14 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
         String[][] filters = {
             {"", "全部来源"},
+            {"unfinished", "未看完"},
             {CoreBridge.DRIVE_XUNLEI, "迅雷云盘"},
             {CoreBridge.DRIVE_QUARK, "夸克网盘"},
             {CoreBridge.DRIVE_LOCAL, "本地影库"},
             {CoreBridge.DRIVE_STREAM, "网络串流"}
         };
         TvFocusFrame firstChip = null;
-        int[] icons = {LumaIcons.HISTORY, LumaIcons.XUNLEI, LumaIcons.QUARK, LumaIcons.STORAGE, LumaIcons.STREAM};
+        int[] icons = {LumaIcons.HISTORY, LumaIcons.PLAY, LumaIcons.XUNLEI, LumaIcons.QUARK, LumaIcons.STORAGE, LumaIcons.STREAM};
         for (int i = 0; i < filters.length; i++) {
             String[] f = filters[i];
             final String fKey = f[0];
@@ -904,73 +1022,63 @@ public final class MainActivity extends Activity implements CastSession.Listener
         filterBar.addView(btnClear, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(this, 56)));
         wrap.addView(filterBar);
-
-        List<JSONObject> all = CoreBridge.historyAll(this);
-        List<JSONObject> filtered = new ArrayList<>();
-        for (JSONObject row : all) {
-            if (historyFilterDrive.isEmpty() || historyFilterDrive.equals(row.optString("drive", ""))) {
-                filtered.add(row);
+        contentHost.addView(wrap, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        String filter = historyFilterDrive;
+        TvFocusFrame chip = firstChip;
+        int ticket = navigation;
+        LumaApp.runIo(() -> {
+            List<JSONObject> all = CoreBridge.historyAll(this);
+            List<JSONObject> filtered = new ArrayList<>();
+            for (JSONObject row : all) {
+                if (filter.isEmpty() || filter.equals(row.optString("drive"))
+                        || "unfinished".equals(filter) && row.optLong("position") > 0 && !WatchHistory.isCompleted(row))
+                    filtered.add(row);
             }
-        }
+            LumaApp.runMain(() -> {
+                if (isDestroyed() || isFinishing() || wrap.getParent() != contentHost || activeTab != TAB_HISTORY) return;
+                showHistory(wrap, filtered, chip, requestFocus && ticket == navigation, previousTag);
+            });
+        });
+    }
 
+    private void showHistory(LinearLayout wrap, List<JSONObject> filtered, View chip,
+                             boolean requestFocus, Object previousTag) {
+        readingHistory = false;
         if (filtered.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText(historyFilterDrive.isEmpty() ? "还没有观看记录" : "这个来源还没有观看记录");
+            empty.setText(historyFilterDrive.isEmpty() ? "还没有观看记录" : "unfinished".equals(historyFilterDrive)
+                    ? "没有未看完的影片" : "这个来源还没有观看记录");
             LumaTheme.applyTextPx(empty, this, 28);
             empty.setTextColor(theme.textSecondary);
             empty.setGravity(Gravity.CENTER);
             wrap.addView(empty, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-            contentHost.addView(wrap, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-            return firstChip;
+            if (requestFocus) chip.requestFocus();
+            return;
         }
-
-        ScrollView scroll = new ScrollView(this);
-        clipViewport(scroll);
-        scroll.setVerticalScrollBarEnabled(false);
-        scroll.setClipChildren(false);
-        scroll.setClipToPadding(false);
-
-        LinearLayout grid = new LinearLayout(this);
-        grid.setOrientation(LinearLayout.VERTICAL);
-        grid.setClipChildren(false);
-        grid.setClipToPadding(false);
-        grid.setPadding(LumaTheme.px(this, 14), LumaTheme.px(this, 10), LumaTheme.px(this, 14), LumaTheme.px(this, 36));
-
-        TvFocusFrame firstCard = null;
-        LinearLayout currentRow = null;
+        spotlight = new WatchSpotlight(this, theme, false);
+        historyBackdropHost.addView(spotlight.backdrop);
+        wrap.addView(spotlight.view, 0, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, LumaTheme.px(this, 225)));
+        PosterGrid history = new PosterGrid(this, 4);
+        historyGrid = history;
+        HistoryAdapter adapter = new HistoryAdapter(this, theme, posterWall, spotlight, filtered, history);
+        history.setAdapter(adapter);
+        int initial = 0;
         for (int i = 0; i < filtered.size(); i++) {
-            if (i % 4 == 0) {
-                currentRow = new LinearLayout(this);
-                currentRow.setOrientation(LinearLayout.HORIZONTAL);
-                currentRow.setClipChildren(false);
-                currentRow.setClipToPadding(false);
-                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                rlp.bottomMargin = LumaTheme.px(this, 24);
-                grid.addView(currentRow, rlp);
+            if (("history:" + WatchHistory.stableKey(filtered.get(i))).equals(previousTag)) {
+                initial = i;
+                break;
             }
-            TvFocusFrame card = createHistoryCard(filtered.get(i));
-            if (firstCard == null) firstCard = card;
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, LumaTheme.px(this, 200), 1f);
-            if (i % 4 != 3) clp.rightMargin = LumaTheme.px(this, 22);
-            currentRow.addView(card, clp);
         }
-        int remSlots = (4 - (filtered.size() % 4)) % 4;
-        for (int s = 0; s < remSlots && currentRow != null; s++) {
-            View ph = new View(this);
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(0, LumaTheme.px(this, 200), 1f);
-            if (s < remSlots - 1) clp.rightMargin = LumaTheme.px(this, 22);
-            currentRow.addView(ph, clp);
+        history.positionRow(initial, 0);
+        wrap.addView(history, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        spotlight.bind(adapter.resolve(initial));
+        if (requestFocus) {
+            View previous = previousTag == null ? null : wrap.findViewWithTag(previousTag);
+            if (previous == null || !previous.requestFocus()) history.reveal(initial, 0);
         }
-
-        scroll.addView(grid);
-        wrap.addView(scroll, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        contentHost.addView(wrap, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        return firstCard != null ? firstCard : firstChip;
     }
 
     // =========================================================================
@@ -1221,13 +1329,48 @@ public final class MainActivity extends Activity implements CastSession.Listener
         startActivity(i);
     }
 
-    private void launchHistoryRow(JSONObject row, boolean fromBeginning) {
+    private void startHistoryPlayer(Intent intent) {
+        returningFromPlayer = activeTab == TAB_HOME && spotlight != null;
+        startActivity(intent);
+    }
+
+    void launchHistoryRow(JSONObject row, boolean fromBeginning) {
         final int generation = ++historyLaunchGeneration;
         String recordedDrive = row.optString("drive", "");
         String drive = "quark".equals(recordedDrive) ? CoreBridge.DRIVE_QUARK : recordedDrive;
         String fileId = row.optString("fileId", "");
         String space = row.optString("fileSpace", "");
         Intent base = CoreBridge.historyRestoreIntent(this, row, fromBeginning);
+        RecentPlay play = spotlight != null && spotlight.current != null && spotlight.current.row == row
+                && spotlight.current.file != null ? spotlight.current : posterWall == null ? null : posterWall.recent(row);
+        if (play != null && play.file != null && play.file.mode.equals(drive)
+                && RecentPlay.matches(play.file, fileId, space, row.optString("uri"))) {
+            // Rebuild the playlist for this exact edition. A grouped poster can have
+            // a different preferred file, especially after a newer episode arrived.
+            int login = CloudLogin.generation(drive);
+            JSONObject metadata = play.title.meta;
+            boolean series = play.title.matchedSeries();
+            TvNotice.show(this, "正在准备播放…");
+            LumaApp.runIo(() -> {
+                try {
+                    Intent intent = PosterLibrary.playIntent(this, play.file, fromBeginning);
+                    intent.putExtra("positionMs", base.getLongExtra("positionMs", 0L));
+                    if (metadata != null) intent.putExtra("tmdbId", metadata.optInt("tmdbId"))
+                            .putExtra("tmdbSeries", series).putExtra("originalLanguage", metadata.optString("originalLanguage"));
+                    LumaApp.runMain(() -> {
+                        if (generation == historyLaunchGeneration && foreground && !isFinishing()
+                                && login == CloudLogin.generation(drive)) startHistoryPlayer(intent);
+                    });
+                } catch (Exception failure) {
+                    LumaApp.runMain(() -> {
+                        if (generation == historyLaunchGeneration && foreground && !isFinishing()
+                                && !CloudLogin.requestFailed(drive, login, failure))
+                            TvNotice.show(this, CloudLogin.failureMessage(failure, "无法打开文件，请检查来源或同步片库"));
+                    });
+                }
+            });
+            return;
+        }
 
         // Always verify a cloud history item against the current account and obtain a fresh playback link.
         if ((CoreBridge.DRIVE_XUNLEI.equals(drive) || CoreBridge.DRIVE_QUARK.equals(drive))
@@ -1261,7 +1404,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
                         base.putExtra("variantLabel", rm.variantLabel);
                         if (!rm.subtitleGcid.isEmpty()) base.putExtra("subtitleGcid", rm.subtitleGcid);
                         base.putExtra("parallel", CinemaPrefs.parallelEnabled(this));
-                        startActivity(base);
+                        startHistoryPlayer(base);
                     });
                 } catch (Exception e) {
                     LumaApp.runMain(() -> {
@@ -1274,10 +1417,10 @@ public final class MainActivity extends Activity implements CastSession.Listener
             });
             return;
         }
-        startActivity(base);
+        startHistoryPlayer(base);
     }
 
-    private void showHistoryContextMenu(JSONObject row) {
+    void showHistoryContextMenu(JSONObject row) {
         String title = row.optString("title", "观看记录");
         TvDialogs.showOptions(
                 this,
@@ -1334,6 +1477,10 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK && activeTab == TAB_HOME && spotlight != null) {
+            browsePosters();
+            return true;
+        }
         if (keyCode == KeyEvent.KEYCODE_MENU) {
             if (event.getRepeatCount() == 0) {
                 String nextId = CinemaPrefs.cycleTheme(this);

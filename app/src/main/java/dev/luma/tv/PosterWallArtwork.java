@@ -210,6 +210,7 @@ final class PosterWallArtwork {
         disk.execute(() -> {
             if (group.canceled) return;
             Bitmap result = fetch(url, edge, true);
+            if (!group.canceled && result != null) result.prepareToDraw();
             main.post(() -> {
                 if (pending.get(key) != group) return;
                 if (result != null) {
@@ -223,10 +224,34 @@ final class PosterWallArtwork {
         });
     }
 
+    // Read on the history worker, independently of the queue decoding the first
+    // 18 posters. Never store a private capture under a public artwork URL.
+    Bitmap prepareResume(Context context, RecentPlay play) {
+        warmLocal(play.value("logo"), 780);
+        if (warmLocal(play.value("backdrop"), 1680)) return null;
+        int width = context.getResources().getDisplayMetrics().widthPixels;
+        if (width >= 1920 && warmLocal(play.value("backdropOriginal"), Math.min(3840, width))) return null;
+        Bitmap capture = WatchArtwork.load(context, play.row);
+        if (capture != null) capture.prepareToDraw();
+        return capture;
+    }
+
+    private boolean warmLocal(String url, int edge) {
+        if (!url.startsWith("https://")) return false;
+        String key = edge + "/" + url;
+        if (memory.get(key) != null) return true;
+        Bitmap image = fetch(url, edge, true);
+        if (image == null) return false;
+        image.prepareToDraw();
+        memory.put(key, image);
+        return true;
+    }
+
     private void download(String key, RequestGroup group, BitmapSource source) {
         downloads.execute(() -> {
             if (group.canceled) return;
             Bitmap result = source.read();
+            if (!group.canceled && result != null) result.prepareToDraw();
             main.post(() -> finish(key, group, result));
         });
     }

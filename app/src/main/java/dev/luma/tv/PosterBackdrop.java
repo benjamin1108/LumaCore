@@ -1,6 +1,7 @@
 package dev.luma.tv;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
@@ -22,7 +23,9 @@ final class PosterBackdrop extends FrameLayout {
     private final ImageView still, original, outgoing;
     private final View gridShade;
     private boolean gridVisible;
+    private boolean drawn;
     private String current = "";
+    private final Runnable releasePrevious = this::dissolve;
 
     PosterBackdrop(Context context) {
         super(context);
@@ -58,6 +61,16 @@ final class PosterBackdrop extends FrameLayout {
         return image;
     }
 
+    @Override protected void dispatchDraw(Canvas canvas) {
+        super.dispatchDraw(canvas);
+        drawn = true;
+    }
+
+    boolean ready() {
+        return still.getDrawable() != null || original.getDrawable() != null
+                || !art.loading(still) && !art.loading(original);
+    }
+
     void show(PosterWallTitle title, PosterLibrary.Item file, boolean detail) {
         String url = title.value("backdrop");
         String full = title.value("backdropOriginal");
@@ -68,7 +81,7 @@ final class PosterBackdrop extends FrameLayout {
         setGridShade(!detail);
         if (still.getDrawable() == null && original.getDrawable() == null && !art.loading(still)) {
             if (!url.isEmpty()) art.load(still, url, 1680, () -> reveal(still));
-            else PosterPreview.load(getContext(), file, watched, still, 1280);
+            else PosterPreview.load(getContext(), file, watched, still, 1280, () -> reveal(still));
         }
         // Keep the current preview on screen while the higher resolution image loads.
         int width = getResources().getDisplayMetrics().widthPixels;
@@ -100,31 +113,75 @@ final class PosterBackdrop extends FrameLayout {
     private void change(String key, String seed) {
         current = key;
         Drawable previous = original.getDrawable() != null ? original.getDrawable() : still.getDrawable();
-        outgoing.animate().cancel();
-        outgoing.setImageDrawable(null);
-        if (previous instanceof BitmapDrawable && isShown()) {
-            // Only keep the old pixels for a short dissolve. A slow or failed
-            // request must not permanently pair the new title with an old still.
-            outgoing.setImageBitmap(((BitmapDrawable) previous).getBitmap());
+        removeCallbacks(releasePrevious);
+        if (drawn && isShown() && previous instanceof BitmapDrawable) {
+            outgoing.animate().cancel();
+            if (outgoing.getDrawable() == null || outgoing.getAlpha() < .5f)
+                outgoing.setImageBitmap(((BitmapDrawable) previous).getBitmap());
             outgoing.setAlpha(1f);
-            outgoing.animate().alpha(0f).setDuration(240)
-                    .withEndAction(() -> outgoing.setImageDrawable(null)).start();
+        } else if (!isShown()) {
+            outgoing.animate().cancel();
+            outgoing.setImageDrawable(null);
         }
+        // Dissolve *into* the next decoded image, rather than into a temporary
+        // placeholder. Bound the hold when a remote image is missing.
+        if (outgoing.getDrawable() != null) postDelayed(releasePrevious, 420);
         reset(original);
         reset(still);
+        fallback.setVisibility(VISIBLE);
         fallback.configure(seed, theme, false, true, 0);
+    }
+
+    private void dissolve() {
+        removeCallbacks(releasePrevious);
+        if (outgoing.getDrawable() == null) return;
+        outgoing.animate().alpha(0f).setDuration(220)
+                .withEndAction(() -> outgoing.setImageDrawable(null)).start();
     }
 
     private void reset(ImageView image) {
         image.animate().cancel();
         image.setAlpha(1f);
+        image.setVisibility(VISIBLE);
         art.clear(image);
     }
 
     private void reveal(ImageView image) {
-        if (image == still && outgoing.getDrawable() != null) return;
+        if (image == still && original.getDrawable() != null) return;
+        if (!drawn || !isShown() || outgoing.getDrawable() != null) {
+            image.setAlpha(1f);
+            fallback.setVisibility(INVISIBLE);
+            if (image == original) still.setVisibility(INVISIBLE);
+            dissolve();
+            return;
+        }
         image.setAlpha(0f);
-        image.animate().alpha(1f).setDuration(200).start();
+        image.animate().alpha(1f).setDuration(180).withEndAction(() -> {
+            fallback.setVisibility(INVISIBLE);
+            if (image == original) still.setVisibility(INVISIBLE);
+        }).start();
+    }
+
+    void showHistory(RecentPlay play, boolean fullScreen, Bitmap capture) {
+        if (capture != null) {
+            change("resume", play.name);
+            setGridShade(false);
+            still.setImageBitmap(capture);
+            reveal(still);
+            return;
+        }
+        if (play.title != null && !play.title.value("backdrop").isEmpty()) {
+            show(play.title, play.file, fullScreen);
+            return;
+        }
+        String key = "history/" + SubtitleMemory.digest(WatchHistory.stableKey(play.row))
+                + "/" + play.row.optLong("updatedAt");
+        if (!key.equals(current)) {
+            change(key, play.name);
+            Context app = getContext().getApplicationContext();
+            art.loadBitmap(still, key, () -> WatchArtwork.load(app, play.row), () -> reveal(still));
+        }
+        setGridShade(!fullScreen);
     }
 
     /** Fractional stops work across 720p, 1080p and UHD, including Android 8. */

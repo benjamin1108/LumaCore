@@ -43,6 +43,10 @@ final class PosterPreview {
     }
 
     static void load(Context context, PosterLibrary.Item file, JSONObject historyRow, ImageView target, int maxEdge) {
+        load(context, file, historyRow, target, maxEdge, null);
+    }
+
+    static void load(Context context, PosterLibrary.Item file, JSONObject historyRow, ImageView target, int maxEdge, Runnable loaded) {
         Context app = context.getApplicationContext();
         String link = links.get(file.key);
         long watched = historyRow == null ? 0 : historyRow.optLong("updatedAt");
@@ -56,7 +60,7 @@ final class PosterPreview {
             } catch (IOException | RuntimeException | OutOfMemoryError unavailable) {
                 return null;
             }
-        }, null);
+        }, loaded);
     }
 
     @SuppressWarnings("deprecation")

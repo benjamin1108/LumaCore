@@ -236,6 +236,9 @@ final class PosterLibrary extends SQLiteOpenHelper {
                 }
             }
         }
+        // A launch card asks for a real indexed edition only. Never synthesize
+        // an item from its filename when it may be used to rebuild a playlist.
+        if (name == null) return null;
         MediaTitleParser.Info parsed = MediaTitleParser.parse(name);
         if (parsed.year.isEmpty() && parsed.episodeBadge.isEmpty() || !FolderMediaHelper.isVideoFilename(name)) return null;
         Item file = new Item(new Folder(mode, scope, "", ""),

@@ -23,7 +23,32 @@ public final class PosterWallTitleChecks {
         throw new AssertionError("Missing file " + item.name);
     }
 
+    private static void checkLaunch() throws Exception {
+        JSONObject older = new JSONObject().put("position", 420000).put("duration", 650000)
+                .put("title", "Show.S01E01.mkv").put("uri", "file:///earlier");
+        JSONObject latest = new JSONObject().put("position", 10000).put("duration", 660000)
+                .put("title", "Show.S01E02.mkv").put("uri", "file:///latest");
+        List<JSONObject> rows = Arrays.asList(latest, older);
+        check(RecentPlay.atLaunch(Collections.emptyList()) == null, "first launch goes to posters");
+        check(RecentPlay.atLaunch(rows) == latest, "resume exactly the latest file and episode");
+        check(!new RecentPlay(latest, null, null).episode.isEmpty(), "episode visible before metadata");
+        latest.put("position", 656000);
+        check(RecentPlay.atLaunch(rows) == latest, "use the same completion boundary as playback");
+        latest.put("position", 656001);
+        check(RecentPlay.atLaunch(rows) == null, "finished episode never promotes an older unfinished one");
+        latest.put("position", 9999);
+        check(RecentPlay.atLaunch(rows) == null, "accidental open never promotes an earlier film");
+        latest.put("position", 41000).put("duration", 0);
+        check(RecentPlay.atLaunch(rows) == null, "unknown duration is not a continuation prompt");
+        latest.put("duration", 660000).remove("uri");
+        check(RecentPlay.atLaunch(rows) == null, "malformed newest record never scans backward");
+        check(PosterGrid.next(7, 10, 1, 3, 4) == 9 && PosterGrid.next(9, 10, -1, 3, 4) == 7,
+                "four-column history restores its column after a short last row");
+        System.out.println("PASS latest playback only, completed episode, history navigation");
+    }
+
     static void run() throws Exception {
+        checkLaunch();
         for (int count : new int[]{1, 9, 10, 17, 18, 260, 261, 270}) {
             for (int column = 0; column < Math.min(count, PosterGrid.COLUMNS); column++) {
                 int position = column;
