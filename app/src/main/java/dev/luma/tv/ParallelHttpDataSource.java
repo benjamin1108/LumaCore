@@ -63,7 +63,7 @@ final class ParallelHttpDataSource extends BaseDataSource {
         for (int i = 0; i < SPEED_BUCKETS; i++) BUCKET_BYTES[i] = new AtomicLong(0);
     }
 
-    private static void recordDownloadedBytes(int n) {
+    static void recordDownloadedBytes(int n) {
         if (n <= 0) return;
         long slot = System.currentTimeMillis() / 500L;
         int idx = (int) (slot % SPEED_BUCKETS);

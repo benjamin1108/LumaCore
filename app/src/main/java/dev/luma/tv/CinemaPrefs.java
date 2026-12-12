@@ -129,7 +129,10 @@ public final class CinemaPrefs {
     public enum SubtitleStyle {
         ENGLISH_SCALE("英文相对字号", "相对于中文字幕字号", "sub_english_scale", 2, ENGLISH_SIZES),
         CHINESE_COLOR("中文字幕颜色", "设置中文字幕的文字颜色", "sub_chinese_color", 0, COLOR_NAMES),
-        ENGLISH_COLOR("英文字幕颜色", "设置英文字幕的文字颜色", "sub_english_color", 0, COLOR_NAMES);
+        ENGLISH_COLOR("英文字幕颜色", "设置英文字幕的文字颜色", "sub_english_color", 0, COLOR_NAMES),
+        TRANSPARENCY("字幕背景透明度", "左右调整文字下方的黑色底衬，100% 为全透明", "sub_background_transparency", 10,
+                Arrays.asList("0% · 不透明", "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100% · 全透明")),
+        POSITION("字幕位置", "底部适合宽银幕电影，也可将字幕移至上方", "sub_pos_idx", 0, Arrays.asList("底部", "偏上", "顶部"));
 
         final String title, description;
         private final String key;
@@ -154,16 +157,16 @@ public final class CinemaPrefs {
         }
 
         boolean isCustom(int index) {
-            return this != ENGLISH_SCALE && index == labels.size() - 1;
+            return labels == COLOR_NAMES && index == labels.size() - 1;
         }
 
         void selectCustomColor(Context c, int rgb) {
-            if (this == ENGLISH_SCALE) return;
+            if (labels != COLOR_NAMES) return;
             prefs(c).edit().putInt(key + "_rgb", rgb | 0xFF000000).putInt(key, labels.size() - 1).apply();
         }
 
         List<String> options(Context c) {
-            if (this == ENGLISH_SCALE || !prefs(c).contains(key + "_rgb")) return labels;
+            if (labels != COLOR_NAMES || !prefs(c).contains(key + "_rgb")) return labels;
             List<String> choices = new ArrayList<>(labels);
             choices.set(labels.size() - 1, "自定义调色盘 · " + customHex(c));
             return choices;
@@ -199,11 +202,29 @@ public final class CinemaPrefs {
 
     /** 0=底部, 1=偏上, 2=顶部 */
     public static int subtitlePositionIndex(Context c) {
-        return Math.max(0, Math.min(2, prefs(c).getInt("sub_pos_idx", 0)));
+        return SubtitleStyle.POSITION.selected(c);
     }
 
     public static void setSubtitlePositionIndex(Context c, int idx) {
-        prefs(c).edit().putInt("sub_pos_idx", Math.max(0, Math.min(2, idx))).apply();
+        SubtitleStyle.POSITION.select(c, Math.max(0, Math.min(2, idx)));
+    }
+
+    // Tenths of a percent of screen height. A step is about one pixel at 1080p.
+    static final int DEFAULT_GAP = 8;
+    static int bottomGap(Context c) {
+        return Math.max(0, Math.min(200, prefs(c).getInt("sub_bottom_gap", DEFAULT_GAP)));
+    }
+
+    static void setBottomGap(Context c, int value) {
+        prefs(c).edit().putInt("sub_pos_idx", 0).putInt("sub_bottom_gap", Math.max(0, Math.min(200, value))).apply();
+    }
+
+    static float subtitleInset(int position, int gap) {
+        return position == 2 ? 0.76f : position == 1 ? 0.14f : Math.max(0, Math.min(200, gap)) / 1000f;
+    }
+
+    static int subtitleBackground(int transparency) {
+        return Math.round((10 - Math.max(0, Math.min(10, transparency))) * 25.5f) << 24;
     }
 
     static final int SORT_NAME = 1, SORT_ADDED = 2;

@@ -218,7 +218,7 @@ public final class CinemaSeekBar extends View {
             if (scrubPosMs >= 0L) {
                 long diffSec = (scrubPosMs - positionMs) / 1000L;
                 if (diffSec != 0) {
-                    timeLabel += (diffSec > 0 ? "  +" : "  -") + CoreBridge.formatTime(Math.abs(diffSec) * 1000L);
+                    timeLabel += "    " + SeekFeedback.delta(diffSec);
                 }
             }
             textPaint.setTextSize(LumaTheme.pxf(getContext(), 22f));
@@ -230,13 +230,13 @@ public final class CinemaSeekBar extends View {
             float br = theme.isMonolith() ? LumaTheme.pxf(getContext(), 2f) : LumaTheme.pxf(getContext(), 12f);
 
             rf.set(bx, by, bx + bw, by + bh);
-            bubblePaint.setColor(theme.isMonolith() ? theme.focusFillInvert : (theme.isAurora() ? 0xEE141830 : 0xEE18181C));
+            bubblePaint.setColor(TvNotice.surfaceColor(theme));
             c.drawRoundRect(rf, br, br, bubblePaint);
             bubbleStroke.setStrokeWidth(Math.max(1f, LumaTheme.pxf(getContext(), 1.4f)));
-            bubbleStroke.setColor(theme.isMonolith() ? theme.accent : (theme.isAurora() ? 0x99818CF8 : 0x55FFFFFF));
+            bubbleStroke.setColor(0x28FFFFFF);
             c.drawRoundRect(rf, br, br, bubbleStroke);
 
-            textPaint.setColor(theme.isMonolith() ? 0xFF0D0D0D : 0xFFFFFFFF);
+            textPaint.setColor(0xFFF0F0EE);
             Paint.FontMetrics fm = textPaint.getFontMetrics();
             float ty = by + (bh - (fm.bottom - fm.top)) * 0.5f - fm.top;
             c.drawText(timeLabel, bx + bw * 0.5f, ty, textPaint);

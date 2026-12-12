@@ -19,6 +19,7 @@ import java.util.List;
 final class SidecarSubtitleChecks {
     static void run() {
         checkTimelines();
+        checkLayout();
         String fixture = "1\n00:00:01,000 --> 00:00:02,000\n{\\pos(98,255)}第一行\n\n"
                 + "2\n00:00:01,000 --> 00:00:02,000\nSecond line\n\n"
                 + "3\n00:00:01,000 --> 00:00:02,000\n{\\pos(286,255)}第一行\n\n"
@@ -35,6 +36,27 @@ final class SidecarSubtitleChecks {
         }
         System.out.println("PASS stereo subtitle duplicate removal and bilingual dialogue");
         checkBilingualRendering();
+    }
+
+    private static void checkLayout() {
+        check(Math.round(CinemaPrefs.subtitleInset(0, CinemaPrefs.DEFAULT_GAP) * 1080) == 9
+                && CinemaPrefs.subtitleInset(0, 0) == 0f
+                && CinemaPrefs.subtitleInset(0, 1) < CinemaPrefs.subtitleInset(0, 2),
+                "bottom captions can touch the bottom of the viewport with fine steps");
+        check(CinemaPrefs.subtitleInset(1, 0) == 0.14f && CinemaPrefs.subtitleInset(2, 0) == 0.76f,
+                "fine adjustments do not override other presets");
+        check(CinemaPrefs.subtitleBackground(10) == 0 && CinemaPrefs.subtitleBackground(5) == 0x80000000
+                && CinemaPrefs.subtitleBackground(0) == 0xff000000
+                && !CinemaPrefs.SubtitleStyle.TRANSPARENCY.isCustom(10)
+                && !CinemaPrefs.SubtitleStyle.POSITION.isCustom(2), "transparent, translucent and opaque subtitle backgrounds");
+        Bitmap bitmap = Bitmap.createBitmap(2, 1, Bitmap.Config.ARGB_8888);
+        Cue lower = new Cue.Builder().setBitmap(bitmap).setLine(0.8f, Cue.LINE_TYPE_FRACTION)
+                .setLineAnchor(Cue.ANCHOR_TYPE_START).setBitmapHeight(0.05f).build();
+        Cue upper = lower.buildUpon().setLine(0.15f, Cue.LINE_TYPE_FRACTION).build();
+        List<Cue> moved = BilingualSubtitles.placeBitmaps(Arrays.asList(upper, lower), 0.008f);
+        check(moved.get(0) == upper && Math.abs(moved.get(1).line + 0.05f - 0.992f) < 0.0001f,
+                "move bottom bitmap dialogue without moving a positioned sign");
+        System.out.println("PASS subtitle margins, transparency and bitmap placement");
     }
 
     private static void checkTimelines() {

@@ -208,6 +208,27 @@ final class BilingualSubtitles {
                 && a.windowColorSet == b.windowColorSet && a.windowColor == b.windowColor;
     }
 
+    /** Move a lower PGS/VobSub group together, leaving positioned signs at the top alone. */
+    static List<Cue> placeBitmaps(List<Cue> images, float inset) {
+        if (images.isEmpty()) return images;
+        float lowest = 0;
+        for (Cue cue : images) {
+            if (cue.lineType != Cue.LINE_TYPE_FRACTION || cue.line < 0.5f || cue.bitmapHeight <= 0) continue;
+            float below = cue.lineAnchor == Cue.ANCHOR_TYPE_END ? 0 :
+                    cue.lineAnchor == Cue.ANCHOR_TYPE_MIDDLE ? 0.5f : 1;
+            lowest = Math.max(lowest, cue.line + cue.bitmapHeight * below);
+        }
+        if (lowest == 0) return images;
+        float delta = 1 - inset - lowest;
+        List<Cue> result = new ArrayList<>(images.size());
+        for (Cue cue : images) {
+            if (cue.lineType == Cue.LINE_TYPE_FRACTION && cue.line >= 0.5f && cue.bitmapHeight > 0)
+                cue = cue.buildUpon().setLine(Math.max(0, cue.line + delta), Cue.LINE_TYPE_FRACTION).build();
+            result.add(cue);
+        }
+        return result;
+    }
+
     static boolean needsCueLayout(List<Cue> cues) {
         for (Cue cue : cues) {
             // Default WebVTT captions stack upwards from line -1. Default bottom-centred ASS

@@ -1096,6 +1096,13 @@ public final class MainActivity extends Activity implements CastSession.Listener
             TvFocusFrame row = createPrefRow(style.title, style.description, style.currentLabel(this), null);
             SubtitleStyleMenu.bind(this, theme, style, contentHost, row, "  ›", null);
             list.addView(row);
+            if (style == CinemaPrefs.SubtitleStyle.POSITION) {
+                TvFocusFrame gap = TvPreferenceRow.value(this, theme, SubtitleStyleMenu.FINE_POSITION,
+                        "按左右键调整距底比例，按确定恢复 0.8%", SubtitleStyleMenu.gapLabel(this),
+                        SubtitleStyleMenu.VALUE_LABEL, null);
+                SubtitleStyleMenu.bindGap(this, gap, row, "  ›", null);
+                list.addView(gap);
+            }
         }
 
         boolean castOn = CastService.enabled(this);

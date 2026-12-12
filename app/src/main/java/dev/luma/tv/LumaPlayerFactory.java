@@ -9,6 +9,7 @@ import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
@@ -49,11 +50,22 @@ public final class LumaPlayerFactory {
                 ? "" : mediaUri.getPath().toLowerCase(Locale.ROOT);
         boolean isAdaptive = pathLower.endsWith(".m3u8") || pathLower.endsWith(".mpd");
 
-        DataSource.Factory http = (parallel && isHttp && !isAdaptive)
+        boolean parallelHttp = parallel && isHttp && !isAdaptive;
+        DataSource.Factory http = parallelHttp
                 ? new ParallelHttpDataSource.Factory(context, MediaHttp.create(context, driveId), effectiveUa)
                 : new OkHttpDataSource.Factory(MediaHttp.create(context, driveId)).setUserAgent(effectiveUa);
 
         DefaultDataSource.Factory sources = new DefaultDataSource.Factory(context, http);
+        if (!parallelHttp && isHttp) {
+            sources.setTransferListener(new androidx.media3.datasource.TransferListener() {
+                @Override public void onTransferInitializing(DataSource source, DataSpec spec, boolean network) {}
+                @Override public void onTransferStart(DataSource source, DataSpec spec, boolean network) {}
+                @Override public void onTransferEnd(DataSource source, DataSpec spec, boolean network) {}
+                @Override public void onBytesTransferred(DataSource source, DataSpec spec, boolean network, int bytes) {
+                    if (network) ParallelHttpDataSource.recordDownloadedBytes(bytes);
+                }
+            });
+        }
         DefaultRenderersFactory renderers = pcmOnly ? new PcmRenderersFactory(context) : new DefaultRenderersFactory(context);
         renderers.setEnableDecoderFallback(true);
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()

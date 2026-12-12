@@ -44,6 +44,7 @@ import dev.luma.tv.cast.CastSession;
 import dev.luma.tv.drive.SubtitleSearch;
 import dev.luma.tv.drive.XunleiCatalog;
 import dev.luma.tv.ui.CinemaSeekBar;
+import dev.luma.tv.ui.SeekFeedback;
 import dev.luma.tv.ui.LumaIcons;
 import dev.luma.tv.ui.LumaTheme;
 import dev.luma.tv.ui.TvDialogs;
@@ -204,6 +205,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private SubtitleView embeddedSubtitleView;
     private SubtitleView bitmapSubtitleView;
     private List<Cue> embeddedTextCues = Collections.emptyList();
+    private List<Cue> embeddedBitmaps = Collections.emptyList();
     private BilingualSubtitles subtitleStyle;
     private FrameLayout playerRoot;
     private FrameLayout playbackNoticeArea;
@@ -217,7 +219,11 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private LinearLayout loadingOverlay;
     private TextView tvLoadingStatus;
     private TvFocusFrame btnRetry;
-    private TextView quickSeekPill;
+    private SeekFeedback quickSeekPill;
+    private long quickSeekOrigin;
+    private final Runnable showBuffering = () -> {
+        if (player != null && player.getPlaybackState() == Player.STATE_BUFFERING) showLoadingOverlay("正在缓冲");
+    };
 
     // OSD Layer
     private FrameLayout osdLayer;
@@ -285,7 +291,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             player.seekTo(pendingQuickSeekTargetMs);
             pendingQuickSeekTargetMs = -1L;
         }
-        if (quickSeekPill != null) quickSeekPill.setVisibility(View.GONE);
+        if (quickSeekPill != null) quickSeekPill.committed();
     };
 
     @Override
@@ -343,6 +349,9 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         LumaApp.MAIN.removeCallbacks(subtitleTick);
         LumaApp.MAIN.removeCallbacks(autoHideOsdTask);
         LumaApp.MAIN.removeCallbacks(commitQuickSeekTask);
+        LumaApp.MAIN.removeCallbacks(showBuffering);
+        quickSeekPill.dismiss();
+        pendingQuickSeekTargetMs = -1L;
         super.onStop();
     }
 
@@ -427,17 +436,13 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         loadingOverlay.setOrientation(LinearLayout.VERTICAL);
         loadingOverlay.setGravity(Gravity.CENTER);
         int lPadH = LumaTheme.px(this, 34);
-        int lPadV = LumaTheme.px(this, 22);
+        int lPadV = LumaTheme.px(this, 16);
         loadingOverlay.setPadding(lPadH, lPadV, lPadH, lPadV);
-        loadingOverlay.setBackground(theme.makeGlassCard(
-                this,
-                theme.isMonolith() ? 0xE6121211 : 0xD80E101C,
-                theme.surfaceBorder,
-                theme.isAurora() ? 28 : theme.cardRadiusPx));
+        loadingOverlay.setBackground(TvNotice.surface(this, theme));
 
         tvLoadingStatus = new TextView(this);
-        tvLoadingStatus.setText("正在连接高速缓冲…");
-        LumaTheme.applyTextPx(tvLoadingStatus, this, 25);
+        tvLoadingStatus.setText("正在连接");
+        LumaTheme.applyTextPx(tvLoadingStatus, this, 24);
         tvLoadingStatus.setTypeface(LumaTheme.TYPE_MEDIUM);
         LumaTheme.applyTabularNums(tvLoadingStatus);
         tvLoadingStatus.setTextColor(theme.textPrimary);
@@ -462,18 +467,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
         // 5. Quick-Seek Center Pill (when OSD is hidden)
-        quickSeekPill = new TextView(this);
-        LumaTheme.applyTextPx(quickSeekPill, this, 32);
-        quickSeekPill.setTypeface(LumaTheme.TYPE_BOLD);
-        LumaTheme.applyTabularNums(quickSeekPill);
-        quickSeekPill.setTextColor(theme.textPrimary);
-        quickSeekPill.setPadding(LumaTheme.px(this, 36), LumaTheme.px(this, 18), LumaTheme.px(this, 36), LumaTheme.px(this, 18));
-        quickSeekPill.setBackground(theme.makeGlassCard(
-                this,
-                theme.isMonolith() ? 0xF0141413 : 0xE6101324,
-                theme.isMonolith() ? theme.accent : theme.surfaceBorder,
-                theme.isAurora() ? 999 : theme.cardRadiusPx));
-        quickSeekPill.setVisibility(View.GONE);
+        quickSeekPill = new SeekFeedback(this);
         root.addView(quickSeekPill, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
 
@@ -552,11 +546,13 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
         osdBadgeRow = new LinearLayout(this);
         osdBadgeRow.setOrientation(LinearLayout.HORIZONTAL);
+        osdBadgeRow.setGravity(Gravity.CENTER_VERTICAL);
+        osdBadgeRow.setBaselineAligned(false);
         osdBadgeRow.setPadding(0, LumaTheme.px(this, 12), 0, 0);
         titleCol.addView(osdBadgeRow);
         if (theme.isMonolith()) {
             osdMediaDetails = new TextView(this);
-            osdMediaDetails.setMaxLines(2);
+            osdMediaDetails.setSingleLine(true);
             osdMediaDetails.setEllipsize(TextUtils.TruncateAt.END);
             osdMediaDetails.setTextColor(0xFFE1DFDA);
             osdMediaDetails.setShadowLayer(LumaTheme.pxf(this, 4), 0, 1, 0xFF000000);
@@ -567,7 +563,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
         topHud.addView(titleCol, tclp);
 
-        // Top-right Clock + Finish Time + Live 6-Thread Speed Pill
+        // Reserve the right side for the two time labels.
         LinearLayout rightTelemetry = new LinearLayout(this);
         rightTelemetry.setOrientation(LinearLayout.VERTICAL);
         rightTelemetry.setGravity(Gravity.END);
@@ -586,18 +582,15 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         tvOsdFinishAt.setPadding(0, LumaTheme.px(this, 4), 0, LumaTheme.px(this, 10));
         rightTelemetry.addView(tvOsdFinishAt);
 
-        tvOsdSpeedHud = new TextView(this);
-        LumaTheme.applyTextPx(tvOsdSpeedHud, this, 20);
-        tvOsdSpeedHud.setTypeface(LumaTheme.TYPE_MEDIUM);
+        tvOsdSpeedHud = theme.createSpecBadge(this, "", false);
+        tvOsdSpeedHud.setVisibility(View.GONE);
+        tvOsdSpeedHud.setLetterSpacing(0);
         LumaTheme.applyTabularNums(tvOsdSpeedHud);
-        tvOsdSpeedHud.setTextColor(theme.isAurora() ? 0xFF99F6E4 : 0xFFFFFFFF);
-        tvOsdSpeedHud.setPadding(LumaTheme.px(this, 16), LumaTheme.px(this, 7), LumaTheme.px(this, 16), LumaTheme.px(this, 7));
-        tvOsdSpeedHud.setBackground(theme.makeGlassCard(
-                this,
-                theme.isMonolith() ? 0xCC161615 : 0x44000000,
-                theme.surfaceBorder,
-                theme.isAurora() ? 999 : theme.badgeRadiusPx));
-        rightTelemetry.addView(tvOsdSpeedHud);
+        LumaIcons.IconDrawable download = LumaIcons.get(LumaIcons.DOWNLOAD, tvOsdSpeedHud.getCurrentTextColor());
+        int icon = LumaTheme.px(this, 21);
+        download.setBounds(0, 0, icon, icon);
+        tvOsdSpeedHud.setCompoundDrawables(download, null, null, null);
+        tvOsdSpeedHud.setCompoundDrawablePadding(LumaTheme.px(this, 7));
 
         topHud.addView(rightTelemetry);
         layer.addView(topHud, new FrameLayout.LayoutParams(
@@ -605,10 +598,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
         osdNoticeArea = new FrameLayout(this);
         layer.addView(osdNoticeArea, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
-        topHud.addOnLayoutChangeListener((v, l, t, r, bottom, oldL, oldT, oldR, oldBottom) -> {
-            if (bottom != oldBottom) osdNoticeArea.setTranslationY(bottom);
-        });
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // ---- Bottom Controls Deck (Theme-Specific Geometry!) ----
         LinearLayout bottomWrap = new LinearLayout(this);
@@ -1203,7 +1193,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             return;
         }
 
-        showLoadingOverlay("正在建立 4K 高速缓冲通道…");
+        showLoadingOverlay("正在准备播放");
         Uri uri = Uri.parse(mediaUriString);
         pcmOnlyPlayer = currentSpeed != 1f;
         stretchableOutput = false;
@@ -1245,8 +1235,10 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         playerListener = new Player.Listener() {
             @Override
             public void onPlaybackStateChanged(int state) {
+                if (player != started) return;
+                LumaApp.MAIN.removeCallbacks(showBuffering);
                 if (state == Player.STATE_BUFFERING) {
-                    showLoadingOverlay("正在缓冲…");
+                    if (!loadingOverlay.isShown()) LumaApp.MAIN.postDelayed(showBuffering, 480L);
                 } else if (state == Player.STATE_READY) {
                     chooseSubtitlesWhenReady();
                     hideLoadingOverlay();
@@ -1329,7 +1321,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 // Automatic expired cloud CDN link recovery!
                 if (isCloudDrive() && !DiscPlayback.isDisc(uri) && !TextUtils.isEmpty(fileId) && !retriedExpiredUrl) {
                     retriedExpiredUrl = true;
-                    showLoadingOverlay("云盘直链已过期，正在自动重新签发高速直链…");
+                    showLoadingOverlay("正在更新播放地址");
                     resolveAndStartCloudEpisode();
                     return;
                 }
@@ -1368,7 +1360,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         final int gen = mediaSessionGen.get();
         final String drive = driveId, id = fileId, space = fileSpace, variant = activeVariantLabel;
         final int loginCheck = CloudLogin.generation(drive);
-        showLoadingOverlay("正在解析原画高速直链…");
+        showLoadingOverlay("正在获取原画");
         LumaApp.runIo(() -> {
             try {
                 CoreBridge.ResolvedMedia rm = CoreBridge.resolveCloudMedia(
@@ -1535,12 +1527,13 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         pendingSubtitle = null;
         LumaApp.MAIN.removeCallbacks(commitQuickSeekTask);
         pendingQuickSeekTargetMs = -1L;
-        quickSeekPill.setVisibility(View.GONE);
+        quickSeekPill.dismiss();
         setEmbeddedCues(Collections.emptyList());
         releasePlayer();
     }
 
     private void releasePlayer() {
+        LumaApp.MAIN.removeCallbacks(showBuffering);
         if (watchCapture != null) watchCapture.cancel();
         watchCapture = null;
         if (player != null) {
@@ -1629,13 +1622,14 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             else if (cue.text != null) text.add(cue);
         }
         embeddedTextCues = text;
+        embeddedBitmaps = images;
         bitmapSubtitleView.setVisibility(images.isEmpty() ? View.GONE : View.VISIBLE);
-        bitmapSubtitleView.setCues(images);
+        layoutBitmaps();
         renderEmbeddedText();
     }
 
     private void renderEmbeddedText() {
-        if (previewInDrawer && !embeddedTextCues.isEmpty()) {
+        if (!embeddedTextCues.isEmpty() && (previewInDrawer || !BilingualSubtitles.needsCueLayout(embeddedTextCues))) {
             CharSequence text = subtitleStyle.style(BilingualSubtitles.joined(embeddedTextCues));
             embeddedSubtitleView.setCues(Collections.singletonList(new Cue.Builder().setText(text).build()));
         } else {
@@ -2058,7 +2052,14 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private void applySubtitleStylePrefs() {
         subtitleStyle = BilingualSubtitles.fromPrefs(this, theme.kind);
         sidecarSubtitleView.setTextColor(subtitleStyle.primaryColor);
-        embeddedSubtitleView.setStyle(new CaptionStyleCompat(subtitleStyle.primaryColor, Color.TRANSPARENT,
+        int bg = CinemaPrefs.subtitleBackground(CinemaPrefs.SubtitleStyle.TRANSPARENCY.selected(this));
+        android.graphics.drawable.GradientDrawable plate = new android.graphics.drawable.GradientDrawable();
+        plate.setCornerRadius(LumaTheme.pxf(this, 6));
+        plate.setColor(bg);
+        sidecarSubtitleView.setBackground(plate);
+        int padX = LumaTheme.px(this, 10), padY = LumaTheme.px(this, 3);
+        sidecarSubtitleView.setPadding(padX, padY, padX, padY);
+        embeddedSubtitleView.setStyle(new CaptionStyleCompat(subtitleStyle.primaryColor, bg,
                 Color.TRANSPARENT, CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW, 0xF0181818, LumaTheme.TYPE_REGULAR));
         int szIdx = CinemaPrefs.subtitleScaleIndex(this);
         float[] pxSizes = {32f, 40f, 48f, 58f};
@@ -2072,17 +2073,24 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         renderSidecarSubtitles();
     }
 
+    private float subtitleInset() {
+        return CinemaPrefs.subtitleInset(CinemaPrefs.subtitlePositionIndex(this), CinemaPrefs.bottomGap(this));
+    }
+
+    private void layoutBitmaps() {
+        bitmapSubtitleView.setCues(BilingualSubtitles.placeBitmaps(embeddedBitmaps, subtitleInset()));
+    }
+
     private void updateSubtitleInsets() {
-        int position = CinemaPrefs.subtitlePositionIndex(this);
-        int[] bottomMargins = {74, 150, 820};
-        float[] bottomFractions = {0.07f, 0.14f, 0.76f};
+        float fraction = subtitleInset();
         int dockInset = 0;
-        int height = osdLayer == null ? 0 : osdLayer.getHeight();
+        int height = playerRoot.getHeight();
+        if (height <= 0) height = getResources().getDisplayMetrics().heightPixels;
         if (!previewInDrawer && osdVisible && osdDock != null && osdDock.getHeight() > 0) {
             dockInset = Math.max(0, height - osdDock.getTop() + LumaTheme.px(this, 14));
         }
         FrameLayout.LayoutParams text = (FrameLayout.LayoutParams) sidecarStack.getLayoutParams();
-        int bottom = Math.max(dockInset, LumaTheme.px(this, previewInDrawer ? 100 : bottomMargins[position]));
+        int bottom = Math.max(dockInset, Math.round(height * fraction));
         if (text.bottomMargin != bottom) {
             text.bottomMargin = bottom;
             sidecarStack.setLayoutParams(text);
@@ -2092,7 +2100,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             cues.bottomMargin = dockInset;
             embeddedSubtitleView.setLayoutParams(cues);
         }
-        float fraction = previewInDrawer ? 0.10f : bottomFractions[position];
+        layoutBitmaps();
         if (dockInset > 0 && height > dockInset) {
             fraction = Math.max(0, (height * fraction - dockInset) / (height - dockInset));
         }
@@ -2443,11 +2451,14 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         }
         for (int i = 0; i < Math.min(5, badges.size()); i++) {
             TextView b = theme.createSpecBadge(this, badges.get(i), i == 0);
+            b.setMaxWidth(LumaTheme.px(this, 230));
+            b.setEllipsize(TextUtils.TruncateAt.END);
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             blp.rightMargin = LumaTheme.px(this, 8);
             osdBadgeRow.addView(b, blp);
         }
+        osdBadgeRow.addView(tvOsdSpeedHud);
     }
 
     private void updateEpisodeTransportVisibility() {
@@ -2485,6 +2496,18 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     @Override public FrameLayout noticeArea() {
         if (drawerVisible) return drawerSubtitleArea;
         return osdVisible ? osdNoticeArea : playbackNoticeArea;
+    }
+
+    @Override public int noticeBottomInset() {
+        int h = playerRoot.getHeight();
+        int dock = osdVisible && osdDock.getTop() > 0 ? h - osdDock.getTop() : 0;
+        int base = dock + LumaTheme.px(this, 48);
+        float bottom = subtitleInset();
+        if (!subtitlesDisabled && bottom < 0.5f) {
+            int subtitles = Math.max(Math.round(h * bottom), dock) + LumaTheme.px(this, drawerVisible ? 194 : 160);
+            base = Math.max(base, subtitles);
+        }
+        return base;
     }
 
     private void openSettingsDrawer(int tabIndex) {
@@ -2709,18 +2732,17 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         }));
 
         for (CinemaPrefs.SubtitleStyle style : CinemaPrefs.SubtitleStyle.values()) {
-            TvFocusFrame row = createDrawerOptionRow(style.title, style.currentLabel(this), false, null);
+            String value = style.currentLabel(this);
+            TvFocusFrame row = createDrawerOptionRow(style.title, value, false, null);
             SubtitleStyleMenu.bind(this, theme, style, drawerBodyHost, row, "", this::applySubtitleStylePrefs);
             drawerBodyHost.addView(row);
+            if (style == CinemaPrefs.SubtitleStyle.POSITION) {
+                TvFocusFrame gap = createDrawerOptionRow(SubtitleStyleMenu.FINE_POSITION,
+                        SubtitleStyleMenu.gapLabel(this), false, true, "确定复位", null);
+                SubtitleStyleMenu.bindGap(this, gap, row, "", this::applySubtitleStylePrefs);
+                drawerBodyHost.addView(gap);
+            }
         }
-
-        String[] positions = {"底部", "偏上", "顶部"};
-        int curPos = CinemaPrefs.subtitlePositionIndex(this);
-        drawerBodyHost.addView(createDrawerOptionRow("字幕位置", positions[curPos] + " · 点击切换", false, () -> {
-            CinemaPrefs.setSubtitlePositionIndex(this, (curPos + 1) % positions.length);
-            applySubtitleStylePrefs();
-            renderDrawerBody(false);
-        }));
 
         return searchRow;
     }
@@ -3085,6 +3107,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
     private void showLoadingOverlay(String msg) {
         if (loadingOverlay == null) return;
+        quickSeekPill.dismiss();
         btnRetry.setVisibility(View.GONE);
         tvLoadingStatus.setText(msg);
         loadingOverlay.setVisibility(View.VISIBLE);
@@ -3114,7 +3137,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         hideOsd();
         LumaApp.MAIN.removeCallbacks(commitQuickSeekTask);
         pendingQuickSeekTargetMs = -1L;
-        quickSeekPill.setVisibility(View.GONE);
+        LumaApp.MAIN.removeCallbacks(showBuffering);
+        quickSeekPill.dismiss();
         tvLoadingStatus.setText(message + "\n按返回键退出播放");
         loadingOverlay.setVisibility(View.VISIBLE);
         btnRetry.setVisibility(View.VISIBLE);
@@ -3127,7 +3151,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
         if (loadingOverlay != null && loadingOverlay.getVisibility() == View.VISIBLE
                 && btnRetry.getVisibility() != View.VISIBLE && bps > 0) {
-            tvLoadingStatus.setText("正在高速缓冲…  " + CoreBridge.formatSpeed(bps));
+            tvLoadingStatus.setText("正在缓冲   ·   " + CoreBridge.formatSpeed(bps));
         }
 
         if (player == null) return;
@@ -3164,8 +3188,9 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         boolean isHttp = mediaUriString.startsWith("http://") || mediaUriString.startsWith("https://");
         if (isHttp) {
             tvOsdSpeedHud.setVisibility(View.VISIBLE);
-            tvOsdSpeedHud.setText("↓ " + CoreBridge.formatSpeed(bps)
-                    + (parallelStream ? "  ·  6 线程" : "  ·  直连"));
+            String speed = CoreBridge.formatSpeed(bps);
+            if (!TextUtils.equals(tvOsdSpeedHud.getText(), speed)) tvOsdSpeedHud.setText(speed);
+            tvOsdSpeedHud.setContentDescription("下载速度 " + speed);
         } else {
             tvOsdSpeedHud.setVisibility(View.GONE);
         }
@@ -3190,18 +3215,20 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private void triggerQuickSeek(int direction) {
         if (player == null) return;
         long dur = player.getDuration();
-        if (dur <= 0L) return;
+        if (dur <= 0L || !player.isCurrentMediaItemSeekable()) return;
 
         int stepSec = CinemaPrefs.seekStepSec(this);
         long cur = player.getCurrentPosition();
+        if (pendingQuickSeekTargetMs < 0L) quickSeekOrigin = cur;
         long base = pendingQuickSeekTargetMs >= 0L ? pendingQuickSeekTargetMs : cur;
         pendingQuickSeekTargetMs = Math.max(0L, Math.min(dur, base + direction * stepSec * 1000L));
 
-        long deltaSec = (pendingQuickSeekTargetMs - cur) / 1000L;
-        String sign = deltaSec >= 0 ? "+" : "-";
-        quickSeekPill.setText(sign + CoreBridge.formatTime(Math.abs(deltaSec) * 1000L)
-                + "   →   " + CoreBridge.formatTime(pendingQuickSeekTargetMs) + " / " + CoreBridge.formatTime(dur));
-        quickSeekPill.setVisibility(View.VISIBLE);
+        hideLoadingOverlay();
+        quickSeekPill.preview(quickSeekOrigin, pendingQuickSeekTargetMs, dur);
+        if (osdVisible) {
+            seekBar.updateTimeline(pendingQuickSeekTargetMs, player.getBufferedPosition(), dur);
+            bumpOsdTimeout();
+        }
 
         LumaApp.MAIN.removeCallbacks(commitQuickSeekTask);
         LumaApp.MAIN.postDelayed(commitQuickSeekTask, 320L);
