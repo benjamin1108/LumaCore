@@ -784,6 +784,9 @@ public final class MainActivity extends Activity implements CastSession.Listener
         cloudGrid.addView(qkCard, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
         col.addView(cloudGrid, cgLp);
 
+        col.addView(createPrefRow("站点找片", "极影会、布谷 TV · 浏览最近更新，选择影片版本", "打开",
+                () -> startActivity(new Intent(this, SiteDiscoveryActivity.class))));
+
         // Local & Direct Stream Cards
         col.addView(createSectionHeader("本地与网络", ""));
 

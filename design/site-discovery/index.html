@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101211">
+  <title>站点找片 · 流光 LumaCore</title>
+  <link rel="stylesheet" href="prototype.css">
+  <script defer src="prototype.js"></script>
+</head>
+<body data-page="discover">
+  <header class="topbar">
+    <div class="brand" aria-label="流光 LumaCore">
+      <span class="brand-mark" aria-hidden="true"><i></i><i></i></span><span>Luma<span class="brand-light">Core</span></span>
+    </div>
+    <nav aria-label="主导航">
+      <button data-nav="library">海报墙</button>
+      <button data-nav="directory">目录</button>
+      <button data-nav="discover" aria-current="page">站点找片</button>
+      <button data-nav="tasks">转存记录</button>
+    </nav>
+    <div class="header-status"><span class="status-dot"></span><span>演示模式</span></div>
+  </header>
+  <main id="screen" aria-label="站点找片"></main>
+  <footer class="controls">
+    <div class="remote-guide"><span><kbd>←</kbd><kbd>→</kbd> 切换</span><span><kbd>OK</kbd> 确定</span><span><kbd>ESC</kbd> 返回</span></div>
+    <div id="demo-caption" aria-live="polite" hidden></div>
+    <button id="demo"><span class="demo-play" aria-hidden="true">▶</span> 自动演示</button>
+  </footer>
+  <div id="overlay"></div>
+</body>
+</html>

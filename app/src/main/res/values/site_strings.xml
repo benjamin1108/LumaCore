@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="site_login_instructions">%1$s · 登录后返回目标页，按菜单键读取</string>
+    <string name="site_host_only">仅可在 %1$s 内登录</string>
+    <string name="site_open_failed">无法打开登录页，请检查电视的系统 WebView。</string>
+    <string name="site_session_failed">无法读取站点会话，请检查系统 WebView。</string>
+    <string name="site_resource_count">%1$d 条可选资源 · 选择后提交到对应网盘根目录</string>
+    <string name="site_return_target">请完成登录，返回目标页并等待加载完成</string>
+</resources>

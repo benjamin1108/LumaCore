@@ -241,7 +241,7 @@ public final class XunleiAuth {
         return createAuthorizedClient(context, null);
     }
 
-    private static OkHttpClient createAuthorizedClient(Context context, String scope) {
+    static OkHttpClient createAuthorizedClient(Context context, String scope) {
         Session session = loadSession(context);
         if (session == null || (scope != null && !scope.equals(session.libraryScope))) return null;
         return RAW_HTTP.newBuilder()

@@ -29,7 +29,7 @@ public final class QuarkDrive {
 
     private static final String CAS_BASE = "https://uop.quark.cn/cas/ajax";
     private static final String PAN_BASE = "https://pan.quark.cn";
-    private static final String DRIVE_API = "https://drive.quark.cn/1/clouddrive";
+    static final String DRIVE_API = "https://drive.quark.cn/1/clouddrive";
     public static final String REFERER = "https://pan.quark.cn/";
     public static final String USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -274,6 +274,25 @@ public final class QuarkDrive {
         saveSession(context, session);
         Log.i(TAG, "Quark login succeeded, nickname=" + nickname);
         return session;
+    }
+
+    /** Re-read the same account's cookies on each step of a share transfer. */
+    static OkHttpClient shareClient(Context context, String scope) {
+        return HTTP.newBuilder().followRedirects(false).followSslRedirects(false)
+                .addInterceptor(chain -> {
+                    Request request = chain.request();
+                    HttpUrl url = request.url();
+                    if (!url.isHttps() || !url.host().equals("drive.quark.cn") || url.port() != 443)
+                        throw new IOException("夸克转存地址无效");
+                    Session session = loadSession(context);
+                    if (session == null || !session.libraryScope.equals(scope))
+                        throw new AuthExpiredException("请重新连接夸克网盘");
+                    Response response = chain.proceed(request.newBuilder()
+                            .header("User-Agent", USER_AGENT).header("Referer", REFERER)
+                            .header("Cookie", session.cookie).build());
+                    updateSessionCookiesIfChanged(context, session, response.headers("Set-Cookie"));
+                    return response;
+                }).build();
     }
 
     /** Lists one page of files in a Quark folder (root is "0"). */
