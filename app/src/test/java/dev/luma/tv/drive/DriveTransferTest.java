@@ -33,8 +33,13 @@ public class DriveTransferTest {
             String reply = replies[requests.size()];
             requests.add(request);
             if (reply == null) throw new IOException("reply lost");
-            return new Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
-                    .body(ResponseBody.create(MediaType.parse("application/json"), reply)).build();
+            Response.Builder response = new Response.Builder().request(request)
+                    .protocol(Protocol.HTTP_1_1).code(200).message("OK");
+            if (reply.startsWith("wg:")) {
+                response.header("X-U-Content-Encoding", "wg");
+                reply = reply.substring(3);
+            }
+            return response.body(ResponseBody.create(MediaType.parse("application/json"), reply)).build();
         }).build();
         return new DriveTransfer(client, thunder);
     }
@@ -42,7 +47,9 @@ public class DriveTransferTest {
     private JSONObject payload(int index) throws IOException, org.json.JSONException {
         Buffer buffer = new Buffer();
         requests.get(index).body().writeTo(buffer);
-        return new JSONObject(buffer.readUtf8());
+        String text = buffer.readUtf8();
+        return new JSONObject("wg".equals(requests.get(index).header("X-U-Content-Encoding"))
+                ? QuarkOffline.decode(text) : text);
     }
 
     @Test public void validatesLinkBeforeChoosingProvider() {
@@ -115,5 +122,68 @@ public class DriveTransferTest {
         IOException error = assertThrows(IOException.class, () -> transfer.submit(Resource.parse(MAGNET)));
         assertFalse(error instanceof Rejected);
         assertEquals(1, requests.size());
+    }
+
+    private static final String PARSED = "{\"code\":0,\"status\":200,\"data\":{\"token\":\"fixture-token\","
+            + "\"finished\":true,\"files\":[{\"file_no\":0},{\"file_no\":\"7,12,7\"}]}}";
+
+    @Test public void quarkOfflineWireFormatChecksTheVersion() throws Exception {
+        assertEquals("NxTFGiL/qySwJSpexPNDuS1r", QuarkOffline.encode("hello"));
+        assertEquals("三体 + 4K", QuarkOffline.decode(QuarkOffline.encode("三体 + 4K")));
+        assertThrows(IOException.class, () -> QuarkOffline.decode("AATFGiL/qySwJSpexPNDuS1r"));
+        assertThrows(IOException.class, () -> QuarkOffline.decode("wrong"));
+    }
+
+    @Test public void sameMagnetCanGoExclusivelyToQuark() throws Exception {
+        DriveTransfer transfer = drive(false, "wg:" + QuarkOffline.encode(PARSED),
+                "{\"code\":0,\"data\":{\"task_id\":\"cloud1\"}}",
+                "{\"task_id\":\"cloud1\",\"status\":1}", "{\"code\":0,\"data\":{\"task_id\":\"cloud1\",\"status\":2}}");
+        Receipt receipt = transfer.submit(Resource.parse(MAGNET));
+        assertEquals(State.SUBMITTED, receipt.state);
+        assertEquals("cloud1", receipt.id);
+        assertEquals(2, requests.size());
+        assertEquals("/1/clouddrive/offline/download/parse", requests.get(0).url().encodedPath());
+        assertEquals("2", requests.get(0).url().queryParameter("api_ver"));
+        assertEquals("wg", requests.get(0).header("X-U-Content-Encoding"));
+        assertEquals(MAGNET, payload(0).getString("url"));
+        assertFalse(payload(0).getBoolean("auto_download"));
+        assertEquals("/1/clouddrive/offline/download/submit", requests.get(1).url().encodedPath());
+        assertEquals("fixture-token", payload(1).getString("token"));
+        assertEquals("[0,7,12]", payload(1).getJSONArray("selected_files").toString());
+        assertEquals("0", payload(1).getString("pdir_fid"));
+        assertEquals(State.SUBMITTED, transfer.check(receipt.id).state);
+        assertEquals(State.COMPLETE, transfer.check(receipt.id).state);
+        assertEquals("cloud1", requests.get(2).url().queryParameter("task_id"));
+    }
+
+    @Test public void refusesIncompleteManifestWithoutCreatingTasks() {
+        for (String broken : new String[]{PARSED.replace("7,12,7", "7,,4"), PARSED.replace("fixture-token", ""),
+                PARSED.replace("file_no", "index"), PARSED.replace("7,12,7", "4294967297"), "{\"code\":0}"}) {
+            requests.clear();
+            DriveTransfer transfer = drive(false, broken);
+            assertThrows(Rejected.class, () -> transfer.submit(Resource.parse(MAGNET)));
+            assertEquals(1, requests.size());
+        }
+        requests.clear();
+        assertThrows(Rejected.class, () -> drive(true).submit(Resource.parse(SHARE)));
+        assertTrue(requests.isEmpty());
+    }
+
+    @Test public void checksPendingParseAndNeverRepostsAnUncertainWrite() {
+        DriveTransfer transfer = drive(false, "{\"code\":0,\"data\":{\"finished\":false}}", PARSED, null);
+        IOException failure = assertThrows(IOException.class, () -> transfer.submit(Resource.parse(MAGNET)));
+        assertFalse(failure instanceof Rejected);
+        assertEquals(3, requests.size());
+        assertEquals(requests.get(0).url(), requests.get(1).url());
+    }
+
+    @Test public void expiredAndFailedQuarkTasksAreNotSuccess() throws Exception {
+        DriveTransfer transfer = drive(false, "{\"code\":31004}",
+                "{\"code\":0,\"data\":{\"task_id\":\"other\",\"status\":2}}",
+                "{\"task_id\":\"same\",\"status\":3}", "{\"task_id\":\"same\",\"status\":4}");
+        assertTrue(assertThrows(Rejected.class, () -> transfer.submit(Resource.parse(MAGNET))).login);
+        assertThrows(IOException.class, () -> transfer.check("same"));
+        assertEquals(State.FAILED, transfer.check("same").state);
+        assertEquals(State.FAILED, transfer.check("same").state);
     }
 }

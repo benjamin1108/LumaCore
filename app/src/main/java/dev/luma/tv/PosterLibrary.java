@@ -762,7 +762,7 @@ final class PosterLibrary extends SQLiteOpenHelper {
             }
         }
         if (!found || deferredSelection && !clips.retained().contains(true)) {
-            throw new IOException("此文件已不在海报墙中，可在来源目录中打开");
+            throw new IOException("此文件已不在影视库中，可在来源目录中打开");
         }
         siblings.addAll(episodes.values());
         JSONObject history = fromBeginning ? null : WatchHistory.findMatch(CoreBridge.historyAll(context), item.mode,

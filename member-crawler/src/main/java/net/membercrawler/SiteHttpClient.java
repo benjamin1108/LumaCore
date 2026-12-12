@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.text.ParseException;
@@ -50,6 +51,11 @@ public final class SiteHttpClient {
             this.status = status;
             this.retryAfter = retryAfter;
         }
+    }
+
+    static final class RedirectException extends IOException {
+        private static final long serialVersionUID = 1L;
+        RedirectException() { super("站点跳转异常"); }
     }
 
     interface ConnectionFactory {
@@ -101,16 +107,36 @@ public final class SiteHttpClient {
     }
 
     public Response get(URI uri) throws IOException {
+        return request(uri, null, null);
+    }
+
+    // Only MemberLogin can supply a body. Redirects never replay credentials.
+    Response signIn(URI uri, URI page, byte[] form) throws IOException {
+        requireAllowed(page);
+        return request(uri, page, form);
+    }
+
+    boolean hasMemberCookie(URI uri) throws IOException {
+        requireAllowed(uri);
+        String cookie = session.cookieFor(uri);
+        if (cookie == null) return false;
+        for (String pair : cookie.split(";")) {
+            if (pair.trim().matches("wordpress_logged_in_[^=]+=.+")) return true;
+        }
+        return false;
+    }
+
+    private Response request(URI uri, URI page, byte[] form) throws IOException {
         Set<URI> visited = new HashSet<>();
         for (int hop = 0; hop <= 5; hop++) {
             requireAllowed(uri);
             if (!visited.add(uri)) {
-                throw new IOException("页面发生循环重定向");
+                throw new RedirectException();
             }
             acquireSlot();
             HttpURLConnection connection = connections.open(uri);
             try {
-                connection.setRequestMethod("GET");
+                connection.setRequestMethod(form == null ? "GET" : "POST");
                 connection.setInstanceFollowRedirects(false);
                 connection.setUseCaches(false);
                 connection.setConnectTimeout(connectTimeoutMillis);
@@ -125,18 +151,34 @@ public final class SiteHttpClient {
                     }
                     connection.setRequestProperty("Cookie", cookie);
                 }
+                if (form != null) {
+                    connection.setDoOutput(true);
+                    connection.setFixedLengthStreamingMode(form.length);
+                    connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+                    connection.setRequestProperty("Referer", page.toString());
+                    connection.setRequestProperty("Origin", "https://" + host);
+                    if ("/wp-admin/admin-ajax.php".equals(uri.getPath())) {
+                        connection.setRequestProperty("Accept", "application/json");
+                        connection.setRequestProperty("X-Requested-With", "XMLHttpRequest");
+                    }
+                    try (OutputStream output = connection.getOutputStream()) {
+                        output.write(form);
+                    }
+                }
 
                 int status = connection.getResponseCode();
                 acceptCookies(uri, connection);
                 if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                    if (form != null && (status == 307 || status == 308)) throw new RedirectException();
+                    form = null;
                     String location = connection.getHeaderField("Location");
                     if (location == null || location.isEmpty()) {
-                        throw new IOException("重定向响应缺少 Location");
+                        throw new RedirectException();
                     }
                     try {
                         uri = uri.resolve(location);
                     } catch (IllegalArgumentException e) {
-                        throw new IOException("重定向地址格式错误");
+                        throw new RedirectException();
                     }
                     continue;
                 }
@@ -152,14 +194,14 @@ public final class SiteHttpClient {
                 connection.disconnect();
             }
         }
-        throw new IOException("重定向超过 5 次");
+        throw new RedirectException();
     }
 
     private void requireAllowed(URI uri) throws IOException {
         if (uri == null || !"https".equalsIgnoreCase(uri.getScheme()) ||
                 !host.equalsIgnoreCase(uri.getHost()) || uri.getRawUserInfo() != null ||
                 (uri.getPort() != -1 && uri.getPort() != 443)) {
-            throw new IOException("请求地址超出站点 HTTPS 范围");
+            throw new RedirectException();
         }
     }
 

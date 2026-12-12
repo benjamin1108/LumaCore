@@ -185,7 +185,7 @@ final class PosterBackdrop extends FrameLayout {
     }
 
     /** Fractional stops work across 720p, 1080p and UHD, including Android 8. */
-    private static final class Shade extends View {
+    static final class Shade extends View {
         private final Paint paint = new Paint(Paint.DITHER_FLAG);
         private final boolean horizontal;
         private final float[] stops;

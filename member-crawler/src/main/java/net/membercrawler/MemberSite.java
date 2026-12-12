@@ -3,8 +3,6 @@ package net.membercrawler;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
-import org.jsoup.nodes.Node;
-import org.jsoup.nodes.TextNode;
 import org.jsoup.select.Elements;
 
 import java.io.ByteArrayInputStream;
@@ -21,6 +19,11 @@ import java.util.regex.Pattern;
 
 /** 极影会的电影库和布谷 TV 的电影分类。每个实例对应一个列表入口。 */
 public final class MemberSite implements Crawler.Site {
+    public static final class LoginRequired extends IOException {
+        private static final long serialVersionUID = 1L;
+        LoginRequired() { super("站点需要重新验证"); }
+    }
+
     public enum Source {
         JYHUI("jyhui", "www.jyhui.net", "https://www.jyhui.net/?type=movie&sort_by=update_time", "/movie/([0-9]+)/?"),
         BUGUTV("bugutv", "www.bugutv.vip", "https://www.bugutv.vip/4kmovie", "/([0-9]+)\\.html");
@@ -67,7 +70,6 @@ public final class MemberSite implements Crawler.Site {
     private static final Pattern INTRO_END = Pattern.compile("◎|磁力链接下载|网盘下载|资源下载|影片截图|新手帮助区");
     private static final Pattern LOGIN = Pattern.compile("(?:请先登录|登录后(?:方可|才能|可)?(?:查看|下载)|登录查看|登录后刷新)");
     private static final Pattern LOCKED = Pattern.compile("(?:隐藏内容|开通会员|升级会员|购买后|解锁后|立即购买|付费阅读|购买查看|仅限会员)");
-    private static final Pattern RELEASE_SIZE = Pattern.compile("【\\s*([0-9]+(?:[.,][0-9]+)?\\s*[KMGT]i?B)\\s*】$", Pattern.CASE_INSENSITIVE);
 
     private final Source source;
     private final String firstPage;
@@ -118,7 +120,7 @@ public final class MemberSite implements Crawler.Site {
         return readDetail(item, Jsoup.parse(html, pageUrl));
     }
 
-    private Crawler.Page readList(Document doc) throws IOException {
+    Crawler.Page readList(Document doc) throws IOException {
         requireMemberPage(doc);
         requireListAddress(doc.location());
         boolean jy = source == Source.JYHUI;
@@ -178,7 +180,8 @@ public final class MemberSite implements Crawler.Site {
             if (!url.isEmpty()) images.add(url);
         }
         Element resources = jy ? content.selectFirst(".movie-downloads") : content;
-        Set<String> magnets = MemberHtml.magnets(resources);
+        Map<String, Crawler.Magnet> releases = MemberHtml.releases(resources, jy);
+        Set<String> magnets = releases.keySet();
         Set<String> pages = new LinkedHashSet<>();
         if (resources != null) {
             for (Element a : resources.select(jy ? ".magnet-list a[href]" : ".ripay-content a[href], a[download][href]")) {
@@ -194,64 +197,14 @@ public final class MemberSite implements Crawler.Site {
             }
         }
         String gate = resources == null ? "" : resources.text();
-        if (magnets.isEmpty() && pages.isEmpty() && LOGIN.matcher(gate).find()) throw new IOException("资源区要求重新登录");
+        if (magnets.isEmpty() && pages.isEmpty() && LOGIN.matcher(gate).find()) throw new LoginRequired();
         Crawler.ResourceStatus status;
         if (!magnets.isEmpty()) status = Crawler.ResourceStatus.MAGNETS_FOUND;
         else if (!pages.isEmpty()) status = Crawler.ResourceStatus.LINKS_ONLY;
         else if (LOCKED.matcher(gate).find()) status = Crawler.ResourceStatus.ACCESS_REQUIRED;
         else status = Crawler.ResourceStatus.NO_LINKS;
         return new Crawler.Movie(title, summary, new ArrayList<>(images), new ArrayList<>(magnets), status,
-                new ArrayList<>(pages), releases(resources, magnets));
-    }
-
-    private List<Crawler.Magnet> releases(Element resources, Set<String> magnets) {
-        Map<String, Crawler.Magnet> rows = new LinkedHashMap<>();
-        if (resources != null && source == Source.JYHUI) {
-            for (Element row : resources.select(".magnet-item")) {
-                String label = row.select(".magnet-title").text();
-                String format = row.select(".magnet-type").text();
-                String size = row.select(".magnet-size").text();
-                for (String uri : MemberHtml.magnets(row)) {
-                    rows.put(uri, new Crawler.Magnet(uri, label, format, size));
-                }
-            }
-        } else if (resources != null) {
-            for (Element anchor : resources.select(".ripay-content a[href]")) {
-                String uri = anchor.attr("href").trim();
-                if (!magnets.contains(uri)) continue;
-                String label = anchor.text().trim();
-                if (label.isEmpty() || label.regionMatches(true, 0, "magnet:", 0, 7)) label = previousLabel(anchor);
-                String size = "";
-                Matcher suffix = RELEASE_SIZE.matcher(label);
-                if (suffix.find()) {
-                    size = suffix.group(1);
-                    label = label.substring(0, suffix.start()).trim();
-                }
-                rows.put(uri, new Crawler.Magnet(uri, label, "", size));
-            }
-        }
-        List<Crawler.Magnet> all = new ArrayList<>(magnets.size());
-        for (String uri : magnets) {
-            Crawler.Magnet row = rows.get(uri);
-            all.add(row == null ? new Crawler.Magnet(uri, "", "", "") : row);
-        }
-        return all;
-    }
-
-    private static String previousLabel(Element anchor) {
-        // 只取同一父节点中紧挨链接的上一行，防止把上一条资源名带过来。
-        for (Node prev = anchor.previousSibling(); prev != null; prev = prev.previousSibling()) {
-            if (prev instanceof TextNode) {
-                String text = ((TextNode) prev).text().trim();
-                if (!text.isEmpty()) return text;
-            } else if (prev instanceof Element) {
-                Element part = (Element) prev;
-                if ("br".equals(part.tagName())) continue;
-                if ("span".equals(part.tagName()) || "strong".equals(part.tagName())) return part.text();
-                break;
-            }
-        }
-        return "";
+                new ArrayList<>(pages), new ArrayList<>(releases.values()));
     }
 
     private static String buguSummary(Element content) {
@@ -292,8 +245,8 @@ public final class MemberSite implements Crawler.Site {
     }
 
     private static void requireMemberPage(Document doc) throws IOException {
-        if (doc.selectFirst("form#loginform, form#join-form") != null) {
-            throw new IOException("页面要求登录，请更新会话后重试");
+        if (doc.selectFirst("form#loginform, form#loginForm, form#join-form") != null) {
+            throw new LoginRequired();
         }
     }
 

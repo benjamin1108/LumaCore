@@ -38,8 +38,12 @@ final class PosterPreview {
     }
 
     private static void remember(String key, String link) {
+        links.put(key, safeLink(link));
+    }
+
+    private static String safeLink(String link) {
         HttpUrl parsed = link != null && link.startsWith("https://") && link.length() <= 8192 ? HttpUrl.parse(link) : null;
-        links.put(key, parsed != null && parsed.username().isEmpty() && parsed.password().isEmpty() ? link : "");
+        return parsed != null && parsed.username().isEmpty() && parsed.password().isEmpty() ? link : "";
     }
 
     static void load(Context context, PosterLibrary.Item file, JSONObject historyRow, ImageView target, int maxEdge) {
@@ -83,15 +87,42 @@ final class PosterPreview {
         return ThumbnailUtils.createVideoThumbnail(media.getAbsolutePath(), MediaStore.Video.Thumbnails.MINI_KIND);
     }
 
+    private static File previewFile(Context app, String key, long size) {
+        return new File(new File(app.getCacheDir(), "drive-previews"),
+                SubtitleMemory.digest(key + "/" + size) + ".jpg");
+    }
+
+    static Bitmap cached(Context app, String key, long size, int edge) {
+        File jpeg = previewFile(app, key, size);
+        return jpeg.isFile() ? PosterWallArtwork.decodeFile(jpeg, edge) : null;
+    }
+
     private static Bitmap cloud(Context app, PosterLibrary.Item file, String link, int edge) throws IOException {
-        File dir = new File(app.getCacheDir(), "drive-previews");
-        File jpeg = new File(dir, SubtitleMemory.digest(file.key + "/" + file.size) + ".jpg");
-        if (jpeg.isFile()) {
-            Bitmap cached = PosterWallArtwork.decodeFile(jpeg, edge);
-            if (cached != null) return cached;
-        }
+        Bitmap cached = cached(app, file.key, file.size, edge);
+        if (cached != null) return cached;
         if (link == null && !PosterAutoSync.running()) link = refreshPreviewLinks(app, file);
         if (link == null || link.isEmpty()) return null;
+        return download(app, file.key, file.size, link);
+    }
+
+    /** Only use a thumbnail supplied in the open directory. Never fetch another folder here. */
+    static void loadListed(Context context, String key, long size, String thumbnail, ImageView target, Runnable loaded) {
+        String link = safeLink(thumbnail);
+        if (link.isEmpty()) return;
+        Context app = context.getApplicationContext();
+        PosterWallArtwork.get(app).loadBitmap(target, "listing/" + key + "/" + size, () -> {
+            try {
+                Bitmap cached = cached(app, key, size, 720);
+                return cached != null ? cached : download(app, key, size, link);
+            } catch (IOException | RuntimeException | OutOfMemoryError unavailable) {
+                return null;
+            }
+        }, loaded);
+    }
+
+    private static Bitmap download(Context app, String key, long size, String link) throws IOException {
+        File jpeg = previewFile(app, key, size);
+        File dir = jpeg.getParentFile();
         Bitmap preview;
         try (Response response = images.newCall(new Request.Builder().url(link).build()).execute()) {
             preview = response.isSuccessful() ? PosterWallArtwork.get(app).decode(response.body(), 720) : null;

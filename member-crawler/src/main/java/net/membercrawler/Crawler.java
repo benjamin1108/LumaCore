@@ -75,12 +75,24 @@ public final class Crawler {
         public final String label;
         public final String format;
         public final String size;
+        private final MagnetInfo info;
 
         public Magnet(String uri, String label, String format, String size) {
             this.uri = required(uri, "magnet.uri");
-            this.label = label == null ? "" : label;
-            this.format = format == null ? "" : format;
-            this.size = size == null ? "" : size;
+            info = new MagnetInfo(this.uri);
+            this.label = !info.name.isEmpty() ? info.name : label == null ? "" : label;
+            this.format = info.format(this.label, format == null ? "" : format);
+            this.size = !info.size.isEmpty() ? info.size : size == null ? "" : size;
+        }
+
+        /** Only combine links after verifying they refer to the same torrent. */
+        public Magnet withDetailsFrom(Magnet other) {
+            Magnet primary = info.name.isEmpty() && !other.info.name.isEmpty() ? other : this;
+            Magnet fallback = primary == this ? other : this;
+            return new Magnet(primary.uri,
+                    primary.label.isEmpty() ? fallback.label : primary.label,
+                    primary.format.isEmpty() ? fallback.format : primary.format,
+                    primary.size.isEmpty() || !fallback.info.size.isEmpty() ? fallback.size : primary.size);
         }
     }
 

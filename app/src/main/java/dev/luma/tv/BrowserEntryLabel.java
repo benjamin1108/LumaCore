@@ -31,17 +31,31 @@ final class BrowserEntryLabel {
         this.version = version;
     }
 
+    /** The directory and discovery use the same spelling and token boundaries. */
+    static final class Specs {
+        final Set<String> editions = new LinkedHashSet<>();
+        final Set<String> picture = new LinkedHashSet<>();
+        final Set<String> audio = new LinkedHashSet<>();
+        final Set<String> codecs = new LinkedHashSet<>();
+
+        Specs(String suffix) {
+            addTokens(editions, EDITION, suffix);
+            addTokens(picture, FORMAT, suffix);
+            addAudio(audio, suffix);
+            addTokens(codecs, CODEC, suffix);
+        }
+    }
+
     static BrowserEntryLabel from(MediaTitleParser.Info info, boolean video, boolean directory) {
         if (!video && !directory) return new BrowserEntryLabel(info.rawName, "");
-        Set<String> editions = new LinkedHashSet<>();
-        addTokens(editions, EDITION, info.releaseSuffix);
+        Specs specs = new Specs(info.releaseSuffix);
         Set<String> tags = new LinkedHashSet<>();
         // Keep distinguishing picture and sound information ahead of secondary source and codec tags.
-        if (!editions.isEmpty()) tags.add(editions.iterator().next());
-        addTokens(tags, FORMAT, info.releaseSuffix);
-        addAudio(tags, info.releaseSuffix);
-        tags.addAll(editions);
-        addTokens(tags, CODEC, info.releaseSuffix);
+        if (!specs.editions.isEmpty()) tags.add(specs.editions.iterator().next());
+        tags.addAll(specs.picture);
+        tags.addAll(specs.audio);
+        tags.addAll(specs.editions);
+        tags.addAll(specs.codecs);
         if (!video && tags.isEmpty() && info.episodeBadge.isEmpty()) {
             return new BrowserEntryLabel(info.rawName, "");
         }

@@ -54,4 +54,18 @@ public class SiteTransfersTest {
                 data -> { throw new IOException("storage full"); },
                 () -> { throw new AssertionError("no durable intent"); }));
     }
+
+    @Test public void oneCopyAcrossCurrentlyConnectedDrivesOnly() {
+        Entry prior = new Entry("xunlei", "current", "btih:one", "电影");
+        rows.add(prior);
+        for (State state : new State[]{State.SUBMITTED, State.COMPLETE, State.UNKNOWN}) {
+            prior.state = state;
+            assertSame(prior, SiteTransfers.otherCopy(rows, "btih:one", "xunlei", "current"));
+            assertNull(SiteTransfers.otherCopy(rows, "btih:two", "xunlei", "current"));
+            assertNull(SiteTransfers.otherCopy(rows, "btih:one", "xunlei", "different"));
+            assertNull(SiteTransfers.otherCopy(rows, "btih:one", "xunlei", ""));
+        }
+        prior.state = State.FAILED;
+        assertNull(SiteTransfers.otherCopy(rows, "btih:one", "xunlei", "current"));
+    }
 }

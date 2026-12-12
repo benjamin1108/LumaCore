@@ -185,7 +185,7 @@ public final class AuthActivity extends Activity {
         leftLp.rightMargin = LumaTheme.px(this, 64);
 
         TextView kicker = new TextView(this);
-        kicker.setText(theme.isMonolith() ? "CONNECT / 连接云端片库 / AES-GCM VAULT" : "CONNECT CLOUD · 添加云端片库");
+        kicker.setText(theme.isMonolith() ? "CONNECT / 连接云端影视库 / AES-GCM VAULT" : "CONNECT CLOUD · 添加云端影视库");
         LumaTheme.applyTextPx(kicker, this, 21);
         kicker.setTypeface(LumaTheme.TYPE_MEDIUM);
         kicker.setLetterSpacing(0.16f);
@@ -476,7 +476,7 @@ public final class AuthActivity extends Activity {
         }
 
         if (reauthorize) {
-            tvSubtitle.setText("请重新扫码登录。成功后将返回上一页并同步片库。");
+            tvSubtitle.setText("请重新扫码登录。成功后将返回上一页并同步影视库。");
         } else if (hasSession) {
             tvSubtitle.setText("当前已登录账号：" + (TextUtils.isEmpty(nick) ? "已授权用户" : nick)
                     + "。你可以直接进入网盘目录，或重新扫码切换账号。");

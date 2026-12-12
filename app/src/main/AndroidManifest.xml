@@ -39,7 +39,7 @@
         </activity>
 
         <activity
-            android:name=".SiteDiscoveryActivity"
+            android:name=".DiscoverySettingsActivity"
             android:exported="false"
             android:screenOrientation="landscape"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|uiMode" />

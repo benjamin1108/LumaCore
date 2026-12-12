@@ -7,6 +7,7 @@ import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -42,6 +43,82 @@ public final class TvDialogs {
     }
 
     private TvDialogs() {}
+
+    /** Exactly one choice can submit a transfer. Back closes the dialog without a callback. */
+    public static void chooseDrive(Activity activity, String film, String specs, String file,
+            String thunderAction, String quarkAction, Runnable thunder, Runnable quark) {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        LumaTheme t = LumaTheme.resolve(activity);
+        Dialog dialog = createBaseDialog(activity);
+        LinearLayout card = createModalCard(activity, t, 1040);
+        TextView title = new TextView(activity);
+        LumaTheme.applyTextPx(title, activity, 38);
+        title.setTypeface(LumaTheme.TYPE_BOLD);
+        title.setTextColor(t.textPrimary);
+        title.setText(thunder == null ? "保存夸克分享" : "保存到哪个网盘？");
+        card.addView(title);
+        for (String line : new String[]{film, specs, file}) {
+            if (line.isEmpty()) continue;
+            TextView text = new TextView(activity);
+            boolean first = card.getChildCount() == 1;
+            LumaTheme.applyTextPx(text, activity, first ? 28 : 23);
+            text.setTypeface(first ? LumaTheme.TYPE_MEDIUM : LumaTheme.TYPE_REGULAR);
+            text.setTextColor(first ? t.textPrimary : t.textSecondary);
+            text.setText(line);
+            text.setMaxLines(first ? 2 : 6);
+            text.setEllipsize(TextUtils.TruncateAt.END);
+            text.setPadding(0, LumaTheme.px(activity, first ? 24 : 10), 0, 0);
+            card.addView(text);
+        }
+        LinearLayout options = new LinearLayout(activity);
+        options.setOrientation(LinearLayout.HORIZONTAL);
+        options.setPadding(0, LumaTheme.px(activity, 36), 0, 0);
+        card.addView(options);
+        if (thunder != null) driveOption(options, dialog, t, LumaIcons.XUNLEI, "迅雷云盘", thunderAction, thunder);
+        driveOption(options, dialog, t, LumaIcons.QUARK, "夸克网盘", quarkAction, quark);
+        dialog.setContentView(wrapCentered(activity, card, false));
+        dialog.show();
+        options.getChildAt(0).requestFocus();
+    }
+
+    private static void driveOption(LinearLayout parent, Dialog dialog, LumaTheme t, int icon,
+            String name, String action, Runnable choose) {
+        Context c = parent.getContext();
+        TvFocusFrame button = new TvFocusFrame(c, t, TvFocusFrame.Style.ROW, t.cardRadiusPx);
+        LinearLayout inner = new LinearLayout(c);
+        inner.setGravity(Gravity.CENTER_VERTICAL);
+        inner.setPadding(LumaTheme.px(c, 28), 0, LumaTheme.px(c, 20), 0);
+        ImageView mark = new ImageView(c);
+        LumaIcons.IconDrawable symbol = LumaIcons.get(icon, t.accent);
+        mark.setImageDrawable(symbol);
+        button.bindIcon(mark, symbol, t.accent);
+        inner.addView(mark, LumaTheme.px(c, 54), LumaTheme.px(c, 54));
+        LinearLayout lines = new LinearLayout(c);
+        lines.setOrientation(LinearLayout.VERTICAL);
+        lines.setPadding(LumaTheme.px(c, 20), 0, 0, 0);
+        TextView label = new TextView(c);
+        LumaTheme.applyTextPx(label, c, 30);
+        label.setTypeface(LumaTheme.TYPE_BOLD);
+        label.setText(name);
+        button.bindText(label, t.textPrimary);
+        lines.addView(label);
+        TextView hint = new TextView(c);
+        LumaTheme.applyTextPx(hint, c, 22);
+        hint.setText(action);
+        hint.setPadding(0, LumaTheme.px(c, 8), 0, 0);
+        button.bindText(hint, t.textSecondary);
+        lines.addView(hint);
+        inner.addView(lines);
+        button.addView(inner);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, LumaTheme.px(c, 132), 1);
+        if (parent.getChildCount() > 0) params.leftMargin = LumaTheme.px(c, 22);
+        parent.addView(button, params);
+        button.setOnClickListener(view -> {
+            if (!dialog.isShowing()) return;
+            dialog.dismiss();
+            choose.run();
+        });
+    }
 
     public static void showOptions(
             Activity activity,
@@ -229,10 +306,13 @@ public final class TvDialogs {
         card.addView(tvTitle);
 
         EditText input1 = createStyledInput(activity, t, hintFirst, initialFirst, kind == InputKind.SECRET);
-        if (kind == InputKind.SECRET) {
-            input1.setSelectAllOnFocus(true);
+        int privateImeFlags = EditorInfo.IME_FLAG_NO_EXTRACT_UI;
+        if (Build.VERSION.SDK_INT >= 26) privateImeFlags |= EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING;
+        if (kind == InputKind.SECRET || passwordSecond) {
             input1.setSaveEnabled(false);
-            input1.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            input1.setSelectAllOnFocus(true);
+            input1.setImeOptions((passwordSecond ? EditorInfo.IME_ACTION_NEXT : EditorInfo.IME_ACTION_DONE)
+                    | privateImeFlags);
             if (dialog.getWindow() != null) dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         }
         if (kind == InputKind.STREAM) {
@@ -252,6 +332,10 @@ public final class TvDialogs {
         final EditText input2;
         if (hintSecond != null) {
             input2 = createStyledInput(activity, t, hintSecond, initialSecond, passwordSecond);
+            if (passwordSecond) {
+                input2.setSaveEnabled(false);
+                input2.setImeOptions(EditorInfo.IME_ACTION_DONE | privateImeFlags);
+            }
             if (kind == InputKind.STREAM) input2.setInputType(InputType.TYPE_CLASS_TEXT);
             LinearLayout.LayoutParams ilp2 = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -298,6 +382,10 @@ public final class TvDialogs {
         });
         actions.addView(btnOk, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(activity, 68)));
+        if (passwordSecond && input2 != null) {
+            btnOk.setId(View.generateViewId());
+            input2.setNextFocusDownId(btnOk.getId());
+        }
         if (kind == InputKind.SUBTITLE_QUERY || kind == InputKind.SECRET) {
             btnOk.setId(View.generateViewId());
             input1.setNextFocusDownId(btnOk.getId());
@@ -315,7 +403,7 @@ public final class TvDialogs {
         }
 
         card.addView(actions);
-        if (kind == InputKind.SUBTITLE_QUERY || kind == InputKind.SECRET) {
+        if (kind == InputKind.SUBTITLE_QUERY || kind == InputKind.SECRET || passwordSecond) {
             // Floating TV keyboards cover the lower half without resizing the dialog window.
             FrameLayout.LayoutParams box = (FrameLayout.LayoutParams) card.getLayoutParams();
             box.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;

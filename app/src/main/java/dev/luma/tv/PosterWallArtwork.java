@@ -167,7 +167,22 @@ final class PosterWallArtwork {
 
     void loadBitmap(ImageView image, String key, BitmapSource source, Runnable loaded) {
         RequestGroup group = bind(image, key, loaded);
-        if (group != null) download(key, group, source);
+        if (group != null) decodeAsync(downloads, key, group, source);
+    }
+
+    /** Directory browsing may read existing pictures, but scrolling must not start a download. */
+    Bitmap cachedPicture(String url, int edge) {
+        if (!url.startsWith("https://")) return null;
+        Bitmap hit = memory.get(edge + "/" + url);
+        // The gallery and the history hero may still hold a decode of a disk-evicted image.
+        if (hit == null) hit = memory.get("360/" + url);
+        if (hit == null && edge >= 720) hit = memory.get("1680/" + url);
+        return hit != null ? hit : fetch(url, edge, true);
+    }
+
+    void loadLocal(ImageView image, String key, BitmapSource source, Runnable loaded) {
+        RequestGroup group = bind(image, key, loaded);
+        if (group != null) decodeAsync(disk, key, group, source);
     }
 
     private boolean coolingDown(String key) {
@@ -214,9 +229,9 @@ final class PosterWallArtwork {
             main.post(() -> {
                 if (pending.get(key) != group) return;
                 if (result != null) {
-                    finish(key, group, result);
+                    finish(key, group, result, false);
                 } else if (!group.targets.isEmpty() || group.ahead != 0 && group.ahead == ahead) {
-                    download(key, group, () -> fetch(url, edge, false));
+                    decodeAsync(downloads, key, group, () -> fetch(url, edge, false));
                 } else {
                     pending.remove(key);
                 }
@@ -247,20 +262,20 @@ final class PosterWallArtwork {
         return true;
     }
 
-    private void download(String key, RequestGroup group, BitmapSource source) {
-        downloads.execute(() -> {
+    private void decodeAsync(ExecutorService workers, String key, RequestGroup group, BitmapSource source) {
+        workers.execute(() -> {
             if (group.canceled) return;
             Bitmap result = source.read();
             if (!group.canceled && result != null) result.prepareToDraw();
-            main.post(() -> finish(key, group, result));
+            main.post(() -> finish(key, group, result, workers == downloads));
         });
     }
 
-    private void finish(String key, RequestGroup group, Bitmap result) {
+    private void finish(String key, RequestGroup group, Bitmap result, boolean rememberFailure) {
         if (pending.get(key) != group) return;
         pending.remove(key);
-        if (result == null) failures.put(key, SystemClock.uptimeMillis() + 30000);
-        else memory.put(key, result);
+        if (result != null) memory.put(key, result);
+        else if (rememberFailure) failures.put(key, SystemClock.uptimeMillis() + 30000);
         for (Target entry : group.targets) {
             ImageView view = entry.image.get();
             if (view == null) continue;

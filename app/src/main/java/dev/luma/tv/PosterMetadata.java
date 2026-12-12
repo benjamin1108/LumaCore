@@ -73,7 +73,7 @@ final class PosterMetadata {
                 return new Config(data.optString("tmdb"), data.optString("fanart"), data.optString("fanartPersonal"), data.optString("omdb"),
                         data.optString("api"), data.optString("image"), data.optString("revision"));
             } catch (JSONException | IllegalArgumentException e) {
-                throw new IOException("无法读取海报墙数据源设置", e);
+                throw new IOException("无法读取影片资料设置", e);
             }
         }
 
@@ -85,7 +85,7 @@ final class PosterMetadata {
                         .put("revision", revision);
                 DeviceVault.write(context, VAULT_KEY, value.toString());
             } catch (JSONException e) {
-                throw new IOException("无法保存海报墙数据源设置", e);
+                throw new IOException("无法保存影片资料设置", e);
             }
         }
     }

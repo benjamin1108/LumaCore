@@ -64,7 +64,7 @@ final class DiscPlayback {
     }
 
     static MediaSource source(Context context, String mode, String manifest, Uri feature, EmbeddedSubtitleTimeline timeline) throws Exception {
-        if (manifest == null || manifest.isEmpty()) throw new IOException("此原盘已不在当前片库，请重新扫描来源");
+        if (manifest == null || manifest.isEmpty()) throw new IOException("此原盘已不在当前影视库，请重新扫描来源");
         JSONObject info = new JSONObject(manifest);
         JSONObject tracks = info.getJSONObject("tracks");
         JSONArray cuts = info.getJSONArray("cuts");

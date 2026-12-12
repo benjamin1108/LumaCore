@@ -19,7 +19,7 @@ import java.io.IOException;
 public final class PosterSettingsActivity extends Activity {
     private enum Service {
         TMDB("TMDB", "Read Access Token 或 API Key", "中文片名、海报、背景图、演职员和系列合集"),
-        FANART_PERSONAL("Fanart.tv 个人密钥", "Personal API Key", "可选 · 为你的影库获取电影艺术字、纯净海报和碟片图"),
+        FANART_PERSONAL("Fanart.tv 个人密钥", "Personal API Key", "可选 · 为你的影视库获取电影艺术字、纯净海报和碟片图"),
         FANART_PROJECT("Fanart.tv 项目密钥", "Project API Key", "可选 · 使用项目凭据访问 Fanart.tv"),
         OMDB("OMDb", "API Key", "可选 · IMDb、烂番茄和 Metacritic 评分");
 

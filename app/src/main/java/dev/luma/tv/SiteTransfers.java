@@ -106,10 +106,29 @@ final class SiteTransfers {
     }
 
     Entry submit(Entry entry, Resource resource) throws IOException {
-        Entry result = sendOnce(read(), entry, this::write,
-                () -> DriveTransfer.connect(context, resource.magnet, entry.scope).submit(resource));
+        List<Entry> entries = read();
+        boolean thunder = CoreBridge.DRIVE_XUNLEI.equals(entry.mode);
+        if ((!thunder && !CoreBridge.DRIVE_QUARK.equals(entry.mode)) || !entry.resourceId.equals(resource.id))
+            throw new IOException("转存目标不匹配");
+        if (resource.magnet) {
+            String other = thunder ? CoreBridge.DRIVE_QUARK : CoreBridge.DRIVE_XUNLEI;
+            Entry existing = otherCopy(entries, resource.id, other, PosterLibrary.account(context, other));
+            if (existing != null) return existing;
+        }
+        Entry result = sendOnce(entries, entry, this::write,
+                () -> DriveTransfer.connect(context, thunder, entry.scope).submit(resource));
         if (result == entry && result.state == State.COMPLETE) PosterAutoSync.manualSync(context);
         return result;
+    }
+
+    /** Avoid a second copy without ever revealing a different user's transfer history. */
+    static Entry otherCopy(List<Entry> entries, String resourceId, String drive, String currentAccount) {
+        if (currentAccount.isEmpty()) return null;
+        for (Entry row : entries) {
+            if (row.mode.equals(drive) && row.scope.equals(currentAccount)
+                    && row.resourceId.equals(resourceId) && row.state != State.FAILED) return row;
+        }
+        return null;
     }
 
     interface Persist { void save(List<Entry> entries) throws IOException; }

@@ -22,7 +22,7 @@ final class PosterSources {
                     if (activity.isFinishing() || activity.isDestroyed()) return;
                     List<String> choices = new ArrayList<>(Arrays.asList("添加本地或 USB 文件夹", "添加迅雷云盘文件夹", "添加夸克网盘文件夹"));
                     if (!folders.isEmpty()) choices.add("管理已收录目录（" + folders.size() + "）");
-                    TvDialogs.showOptions(activity, null, "海报墙片源", choices, TvDialogs.NO_SELECTION, index -> {
+                    TvDialogs.showOptions(activity, null, "影视库来源", choices, TvDialogs.NO_SELECTION, index -> {
                         if (index == 3) manage(activity, folders, onChange);
                         else browse(activity, new String[]{CoreBridge.DRIVE_LOCAL, CoreBridge.DRIVE_XUNLEI, CoreBridge.DRIVE_QUARK}[index]);
                     });
@@ -51,7 +51,7 @@ final class PosterSources {
         }
         TvDialogs.showOptions(activity, null, "已收录目录", labels, TvDialogs.NO_SELECTION, index -> {
             PosterLibrary.Folder folder = folders.get(index);
-            TvDialogs.showOptions(activity, null, labels.get(index), Arrays.asList("重新扫描", "从海报墙移除目录"),
+            TvDialogs.showOptions(activity, null, labels.get(index), Arrays.asList("重新扫描", "从影视库移除目录"),
                     TvDialogs.NO_SELECTION, action -> {
                         if (action == 0) activity.startActivity(PosterLibrary.rescanIntent(activity, folder));
                         else TvDialogs.showOptions(activity, null, "移除「" + folder.name + "」的收录记录？",

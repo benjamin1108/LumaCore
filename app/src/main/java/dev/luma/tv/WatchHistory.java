@@ -220,9 +220,9 @@ final class WatchHistory {
         String id = row.optString("drive");
         if (DRIVE_XUNLEI.equals(id)) return "迅雷云盘";
         if ("quark".equals(id) || MediaHttp.QUARK_NATIVE.equals(id)) return "夸克网盘";
-        if (DRIVE_LOCAL.equals(id)) return "本地影库";
+        if (DRIVE_LOCAL.equals(id)) return "本地影视库";
         String uri = row.optString("uri");
-        if (uri.startsWith("content:") || uri.startsWith("file:")) return "本地影库";
+        if (uri.startsWith("content:") || uri.startsWith("file:")) return "本地影视库";
         return "网络串流";
     }
 

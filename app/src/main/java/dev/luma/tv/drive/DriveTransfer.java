@@ -89,7 +89,7 @@ public final class DriveTransfer {
 
     public static DriveTransfer connect(Context context, boolean xunlei, String scope) throws Rejected {
         Context app = context.getApplicationContext();
-        OkHttpClient client = xunlei ? XunleiAuth.createAuthorizedClient(app, scope) : QuarkDrive.shareClient(app, scope);
+        OkHttpClient client = xunlei ? XunleiAuth.createAuthorizedClient(app, scope) : QuarkDrive.transferClient(app, scope);
         if (client == null || scope.isEmpty()) throw new Rejected("请先登录网盘", true, false);
         return new DriveTransfer(client, xunlei);
     }
@@ -101,9 +101,9 @@ public final class DriveTransfer {
     }
 
     public Receipt submit(Resource resource) throws IOException {
-        if (resource.magnet != xunlei) throw new IllegalArgumentException("资源与目标网盘不匹配");
+        if (xunlei && !resource.magnet) throw new Rejected("夸克分享只能存入夸克网盘", false, false);
         try {
-            if (!xunlei) return saveShare(resource);
+            if (!xunlei) return resource.magnet ? saveMagnet(resource) : saveShare(resource);
             JSONObject payload = new JSONObject().put("kind", "drive#file").put("name", "")
                     .put("parent_id", "").put("space", "").put("upload_type", "UPLOAD_TYPE_URL")
                     .put("url", new JSONObject().put("url", resource.value));
@@ -113,6 +113,36 @@ public final class DriveTransfer {
         } catch (JSONException malformed) {
             throw new IOException("网盘未返回有效回执");
         }
+    }
+
+    private Receipt saveMagnet(Resource resource) throws IOException, JSONException {
+        JSONObject submit;
+        try {
+            HttpUrl parse = quark("offline/download/parse").addQueryParameter("api_ver", "2").build();
+            JSONObject payload = QuarkOffline.parseBody(resource.value);
+            JSONObject parsed = data(request(parse, payload, false));
+            // Parsing is read-only. Submit exactly once and only with the complete file manifest.
+            if (parsed.has("finished") && !parsed.getBoolean("finished")) {
+                Thread.sleep(2000);
+                parsed = data(request(parse, payload, false));
+                if (!parsed.optBoolean("finished"))
+                    throw new Rejected("夸克仍在解析，尚未提交，请稍后重试", false, false);
+            }
+            submit = QuarkOffline.submitBody(parsed);
+        } catch (Rejected refusal) {
+            throw refusal;
+        } catch (InterruptedException canceled) {
+            Thread.currentThread().interrupt();
+            throw new Rejected("已取消解析，未提交任务", false, false);
+        } catch (IOException | JSONException incomplete) {
+            throw new Rejected("夸克未能解析完整文件列表，未提交任务", false, false);
+        }
+        JSONObject result = request(quark("offline/download/submit").build(), submit, true);
+        return new Receipt(taskId(data(result), "task_id"), State.SUBMITTED);
+    }
+
+    private static JSONObject data(JSONObject result) throws JSONException {
+        return result.has("data") ? result.getJSONObject("data") : result;
     }
 
     private Receipt saveShare(Resource resource) throws IOException, JSONException {
@@ -168,11 +198,12 @@ public final class DriveTransfer {
         try {
             if (!xunlei) {
                 HttpUrl url = quark("task").addQueryParameter("task_id", id).addQueryParameter("retry_index", "0").build();
-                JSONObject task = request(url, null, false).getJSONObject("data");
+                JSONObject task = data(request(url, null, false));
                 if (!id.equals(task.optString("task_id", id))) throw new IOException("夸克任务不匹配");
                 int status = task.getInt("status");
                 if (status == 2) return new Receipt(id, State.COMPLETE);
                 if (status == 0 || status == 1) return new Receipt(id, State.SUBMITTED);
+                if (status == 3 || status == 4) return new Receipt(id, State.FAILED);
                 return new Receipt(id, State.UNKNOWN);
             }
             HttpUrl url = HttpUrl.get(XunleiAuth.FILES_ENDPOINT).newBuilder("tasks")
@@ -220,7 +251,11 @@ public final class DriveTransfer {
     private JSONObject request(HttpUrl url, JSONObject payload, boolean write) throws IOException, JSONException {
         Request.Builder request = new Request.Builder().url(url).header("Accept", "application/json")
                 .header("Cache-Control", "no-store");
-        if (payload != null) request.post(RequestBody.create(JSON, payload.toString()));
+        boolean offline = !xunlei && url.encodedPath().startsWith("/1/clouddrive/offline/download/");
+        if (payload != null) {
+            if (offline) request.header("X-U-Content-Encoding", "wg");
+            request.post(RequestBody.create(JSON, offline ? QuarkOffline.encode(payload.toString()) : payload.toString()));
+        }
         try (Response response = client.newCall(request.build()).execute()) {
             int http = response.code();
             if (http == 401) throw new Rejected("网盘登录已失效", true, false);
@@ -231,13 +266,23 @@ public final class DriveTransfer {
             ResponseBody body = response.body();
             if (!response.isSuccessful() || body == null || body.source().request(MAX_RESPONSE + 1L))
                 throw new IOException("网盘响应异常");
-            JSONObject reply = new JSONObject(body.string());
-            if (reply.optInt("code") == 31001 || reply.optInt("status") == 401)
+            String text = body.string();
+            if (!xunlei && ("wg".equalsIgnoreCase(response.header("X-U-Content-Encoding"))
+                    || "wg".equalsIgnoreCase(response.header("Content-Encoding"))))
+                text = QuarkOffline.decode(text);
+            JSONObject reply = new JSONObject(text);
+            int code = reply.optInt("code", -1);
+            if (code == 31001 || code == 31004 || code == 43004 || reply.optInt("status") == 401)
                 throw new Rejected("网盘登录已失效", true, false);
-            if (!xunlei && reply.isNull("code")) throw new IOException("夸克返回的数据不完整");
-            if (xunlei ? !reply.isNull("error") : reply.optInt("code", -1) != 0) {
+            boolean bareResult = !xunlei && !reply.has("data") && !reply.has("code")
+                    && (offline && (reply.has("finished") || reply.has("task_id"))
+                    || url.encodedPath().endsWith("/task") && reply.has("task_id"));
+            if (!xunlei && !bareResult && code < 0) throw new IOException("夸克返回的数据不完整");
+            if (xunlei ? !reply.isNull("error") : !bareResult && code != 0 || reply.optInt("status") >= 400) {
                 if (!xunlei && url.encodedPath().endsWith("/token"))
                     throw new Rejected("请检查夸克提取码或分享有效期", false, true);
+                if (offline && code == 32007) throw new IOException("夸克已有此任务，请先核对");
+                if (offline) throw new Rejected("夸克未接受此磁力资源，请检查网盘权限或资源状态", false, false);
                 throw new Rejected("网盘拒绝了请求，请检查账号权限或剩余空间", false, false);
             }
             return reply;

@@ -4,6 +4,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -143,7 +144,7 @@ public final class SiteHttpClientTest {
         if (!condition) throw new AssertionError(message);
     }
 
-    private static final class Queue implements SiteHttpClient.ConnectionFactory {
+    static final class Queue implements SiteHttpClient.ConnectionFactory {
         final Stub[] replies;
         int calls;
 
@@ -155,9 +156,10 @@ public final class SiteHttpClientTest {
         }
     }
 
-    private static final class Stub extends HttpURLConnection {
+    static final class Stub extends HttpURLConnection {
         private final Map<String, List<String>> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         byte[] body = new byte[0];
+        final ByteArrayOutputStream output = new ByteArrayOutputStream();
         boolean closed;
 
         Stub(int status) throws Exception {
@@ -173,6 +175,7 @@ public final class SiteHttpClientTest {
         }
         public int getResponseCode() { return responseCode; }
         public InputStream getInputStream() { return new ByteArrayInputStream(body); }
+        public OutputStream getOutputStream() { return output; }
         public void disconnect() { closed = true; }
         public boolean usingProxy() { return false; }
         public void connect() {}

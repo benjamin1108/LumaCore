@@ -276,8 +276,8 @@ public final class QuarkDrive {
         return session;
     }
 
-    /** Re-read the same account's cookies on each step of a share transfer. */
-    static OkHttpClient shareClient(Context context, String scope) {
+    /** Re-read the same account's cookies on every share or offline transfer request. */
+    static OkHttpClient transferClient(Context context, String scope) {
         return HTTP.newBuilder().followRedirects(false).followSslRedirects(false)
                 .addInterceptor(chain -> {
                     Request request = chain.request();

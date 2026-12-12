@@ -4,7 +4,7 @@
 
 ## Tri-Theme 10-Foot Design System (`dev.luma.tv.ui`)
 
-Switch instantaneously at runtime from the top bar (`主题` pill) or **Settings › Visual Theme** with zero restart flicker:
+Use **Settings › Visual Theme** to switch themes at runtime. The top bar shows the time next to the five navigation tabs.
 
 1. **曜石 Obsidian** — Pure OLED darkroom cinema (`#000000`), frosted smoked glass, zero artificial color accents, `1.05×` parallax white-rim card focus, and pure-white button inversion.
 2. **墨白 Monolith** — Braun / Swiss editorial 12-column hairline grid (`#0D0D0D`), oversized thin tabular numerics, monochrome viewfinder reticles, warm-ivory `#ECEAE4` focus inversion blocks with `#FF4F1A` Signal Orange guide bars, and an instrument-matrix player OSD.
@@ -12,7 +12,8 @@ Switch instantaneously at runtime from the top bar (`主题` pill) or **Settings
 
 ## Application Screens (`dev.luma.tv`)
 
-- **`MainActivity`** — Cross-source poster wall, secondary directory browser entry, filterable watch history and tri-theme settings.
+- **`MainActivity`** — Library, Directory, Discover, History and Settings. The library groups indexed playable works and keeps editions accessible. Directory preserves storage paths.
+- **`DiscoveryTab` and `DiscoverySettingsActivity`** — The Discover tab is a native TV view. Member accounts are configured separately from metadata providers and cloud drives. See the [Android TV product requirements and acceptance cases](../docs/android-tv-library-discovery-prd.md).
 - **`BrowserActivity`** — Dual-pane Series Detail & infinite-paginated Directory Browser across Xunlei, Quark, Local Storage, USB OTG volumes, and SAF Document Trees, with automatic sibling `.srt/.ass/.vtt` matching and natural episode sorting.
 - **`AuthActivity`** — Native Xunlei OAuth2 device-code QR + password login and Quark CAS QR login with live 3-step polling status and countdown refresh.
 - **`PlaybackActivity`** — Hardware `SurfaceView` 4K HDR/DV player with live multi-connection throughput HUD, automatic expired-CDN link re-signing, dual embedded + zero-reload sidecar/cloud/online subtitle engine (`±0.1s` / `±0.5s` real-time sync offset preview), multi-audio & multi-variant switching, and episode auto-next queue.

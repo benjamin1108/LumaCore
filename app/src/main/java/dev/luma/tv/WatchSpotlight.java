@@ -89,7 +89,7 @@ final class WatchSpotlight {
             actions.setClipToPadding(false);
             actions.setPadding(0, px(44), 0, px(12));
             resume = action(actions, "继续播放", LumaIcons.PLAY, "continue", () -> home.continueWatching(this));
-            action(actions, "海报墙", LumaIcons.VIDEO, "browse", home::browsePosters);
+            action(actions, "影视库", LumaIcons.VIDEO, "browse", home::browsePosters);
             action(actions, "观看历史", LumaIcons.HISTORY, "recents", home::openHistory);
             view.addView(actions);
         } else resume = null;

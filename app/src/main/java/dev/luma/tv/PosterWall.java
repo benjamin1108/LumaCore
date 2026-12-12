@@ -37,7 +37,7 @@ import org.json.JSONObject;
 /** TV home library. Grid, collection and detail navigation share a stable media selection. */
 final class PosterWall {
     static final int FULL = ViewGroup.LayoutParams.MATCH_PARENT, WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
-    private static final String[] FILTERS = {"最近添加", "电影", "剧集", "合集"};
+    private static final String[] FILTERS = {"全部", "电影", "剧集", "合集"};
     private static final int COVER_EDGE = 360;
     private static final List<String> FORMATS = Arrays.asList("所有格式", "4K", "Dolby Vision", "HDR", "Atmos", "REMUX");
     final MainActivity activity;
@@ -107,11 +107,35 @@ final class PosterWall {
         art.warmHome(COVER_EDGE);
         root = new FrameLayout(activity);
         overlay = new FrameLayout(activity);
-        root.addView(text("正在打开影库…", 30, theme.textSecondary), center(WRAP, WRAP));
+        root.addView(text("正在打开影视库…", 30, theme.textSecondary), center(WRAP, WRAP));
         refresh();
     }
 
     View view() { return root; }
+
+    /** Prefer the most recently added work with art in the connected drive's current library. */
+    void showDriveArtwork(String mode, String scope, ImageView target) {
+        PosterWallTitle newest = null;
+        long added = Long.MIN_VALUE;
+        for (PosterWallTitle title : titles) {
+            if (title.value("backdrop").isEmpty() && title.value("poster").isEmpty()) continue;
+            for (PosterLibrary.Item item : title.files) {
+                if (item.addedAt > added && mode.equals(item.mode) && scope.equals(item.scope)) {
+                    newest = title;
+                    added = item.addedAt;
+                }
+            }
+        }
+        if (newest == null) return;
+        String wide = newest.value("backdrop"), poster = newest.value("poster");
+        int revision = CloudLogin.accountRevision();
+        art.loadLocal(target, PosterLibrary.keyOf("drive-cover", mode, scope, wide, poster), () -> {
+            android.graphics.Bitmap cached = art.cachedPicture(wide, 800);
+            return cached != null ? cached : art.cachedPicture(poster, 360);
+        }, () -> {
+            if (!closed && revision == CloudLogin.accountRevision()) target.setVisibility(View.VISIBLE);
+        });
+    }
 
     boolean catalogReady() { return !loading; }
 
@@ -274,7 +298,7 @@ final class PosterWall {
                 activity.runOnUiThread(() -> {
                     if (closed) return;
                     if (loading) publishLibrary(true);
-                    if (observing) TvNotice.show(activity, "影库读取失败，请重新打开海报墙");
+                    if (observing) TvNotice.show(activity, "暂时无法读取影视库，请重新打开");
                     finishRead(readRevision);
                 });
             }
@@ -677,8 +701,8 @@ final class PosterWall {
         String message = TextUtils.join("\n", lines);
         if (message.isEmpty()) message = PosterAutoSync.status();
         if (emptyStatus != null) {
-            String intro = PosterAutoSync.sourceCount() == 0 ? "连接网盘后，影片会自动汇入海报墙。本地或 USB 目录也可加入。"
-                    : "已连接的网盘、授权目录和收藏串流会自动汇入海报墙。";
+            String intro = PosterAutoSync.sourceCount() == 0 ? "连接网盘后，影片会自动汇入影视库。本地或 USB 目录也可加入。"
+                    : "已连接的网盘、授权目录和收藏串流会自动汇入影视库。";
             emptyStatus.setText(message.isEmpty() ? intro : intro + "\n" + message);
         }
         if (statusText != null) statusText.setText(message.isEmpty() ? "尚未发现已连接的来源" : message);
@@ -708,7 +732,7 @@ final class PosterWall {
         LinearLayout actions = new LinearLayout(activity);
         actions.setClipChildren(false);
         actions.setClipToPadding(false);
-        TvFocusFrame back = button("返回海报墙", "return", this::onBack);
+        TvFocusFrame back = button("返回影视库", "return", this::onBack);
         actions.addView(back, buttonParams());
         actions.addView(button("立即同步", "retry", this::requestSync), buttonParams());
         actions.addView(button("连接网盘", "connect", connectDrive), buttonParams());
@@ -725,11 +749,12 @@ final class PosterWall {
 
     private void requestSync() {
         PosterAutoSync.manualSync(activity);
-        TvNotice.show(activity, "已请求重新同步片库");
+        TvNotice.show(activity, "已请求重新同步影视库");
     }
 
     private void updateGalleryLabels() {
-        count.setText(collectionId > 0 ? collectionName : "  " + visible.size() + (filter == 3 ? " 个合集" : " 部"));
+        count.setText(collectionId > 0 ? collectionName : "  " + visible.size()
+                + (filter == 3 ? " 个合集" : " 部 · 最近添加优先"));
         noResults.setVisibility(visible.isEmpty() ? View.VISIBLE : View.GONE);
         noResults.setText(filter == 3 && query.isEmpty() ? "匹配到同系列电影后，合集会出现在这里" : "没有符合条件的影片");
     }
@@ -759,7 +784,7 @@ final class PosterWall {
             renderGallery(true, "search");
             return;
         }
-        TvDialogs.showDualInput(activity, null, "搜索馆藏", "中文片名、原名或合集", "", null, null, false, "搜索",
+        TvDialogs.showDualInput(activity, null, "搜索影视库", "中文片名、原名或合集", "", null, null, false, "搜索",
                 (value, ignored) -> { query = value.trim(); renderGallery(true, query.isEmpty() ? "search" : ""); });
     }
 
@@ -772,7 +797,7 @@ final class PosterWall {
             LinearLayout copy = column();
             copy.setGravity(empty ? Gravity.BOTTOM : Gravity.CENTER_VERTICAL);
             copy.setPadding(px(58), px(38), px(48), empty ? px(76) : px(38));
-            copy.addView(text(empty ? "我的海报墙" : filter == 3 ? "电影合集" : "我的馆藏", 70, theme.textPrimary));
+            copy.addView(text(empty ? "我的影视库" : filter == 3 ? "电影合集" : "我的影视库", 70, theme.textPrimary));
             if (empty) {
                 emptyStatus = text("", 29, theme.textSecondary);
                 emptyStatus.setMaxLines(5);
