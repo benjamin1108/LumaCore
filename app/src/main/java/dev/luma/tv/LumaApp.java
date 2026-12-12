@@ -33,15 +33,18 @@ public final class LumaApp extends Application {
             private int visible;
             private boolean reconfiguring;
             @Override public void onActivityStarted(Activity activity) {
-                if (visible++ == 0 && !reconfiguring) PosterAutoSync.sync(LumaApp.this, true);
+                if (visible++ == 0 && !reconfiguring) {
+                    CloudLogin.foreground();
+                    PosterAutoSync.sync(LumaApp.this, true);
+                }
                 reconfiguring = false;
             }
             @Override public void onActivityStopped(Activity activity) {
                 if (--visible == 0) reconfiguring = activity.isChangingConfigurations();
             }
             @Override public void onActivityCreated(Activity activity, Bundle state) {}
-            @Override public void onActivityResumed(Activity activity) {}
-            @Override public void onActivityPaused(Activity activity) {}
+            @Override public void onActivityResumed(Activity activity) { CloudLogin.resumed(activity); }
+            @Override public void onActivityPaused(Activity activity) { CloudLogin.paused(activity); }
             @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
             @Override public void onActivityDestroyed(Activity activity) {}
         });

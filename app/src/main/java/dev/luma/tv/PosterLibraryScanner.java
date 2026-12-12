@@ -130,6 +130,7 @@ final class PosterLibraryScanner {
                 checkCancelled.run();
                 if (!current.pageIds.add(file.id)) continue;
                 added = true;
+                if (PosterLibraryPath.localArtifact(root.mode, file.name, file.directory ? 0 : file.size)) continue;
                 if (file.directory) {
                     String hint = seriesHint(file.name, current.hint);
                     String path = PosterLibraryPath.append(folder.path, file.name);

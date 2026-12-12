@@ -36,6 +36,13 @@ final class PosterLibraryPath {
 
     private static final Pattern DISC = Pattern.compile("(?i)(?:^|/)BDMV(?=/|$)");
 
+    // Android providers may report missing sizes as zero. Never discard an unknown-size
+    // video, a playlist, a subtitle or a virtual Blu-ray title based on its size alone.
+    static boolean localArtifact(String mode, String name, long bytes) {
+        return CoreBridge.DRIVE_LOCAL.equals(mode) && name != null
+                && (name.startsWith("._") || (bytes > 0 && bytes <= 4096 && FolderMediaHelper.isVideoFilename(name)));
+    }
+
     static boolean iso(String name) {
         return name != null && name.toLowerCase(java.util.Locale.ROOT).endsWith(".iso");
     }

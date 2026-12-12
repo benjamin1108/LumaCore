@@ -256,7 +256,8 @@ final class PosterLibrary extends SQLiteOpenHelper {
                 Folder f = new Folder(c.getString(0), c.getString(1), c.getString(2), c.getString(3), "", false, c.getString(13));
                 PosterLibraryPath location = locations.get(f.path);
                 if (location == null) { location = new PosterLibraryPath(f.path); locations.put(f.path, location); }
-                if (!location.accepts(c.getString(5), c.getInt(12) > 0)
+                if (PosterLibraryPath.localArtifact(f.mode, c.getString(5), c.getLong(8))
+                        || !location.accepts(c.getString(5), c.getInt(12) > 0)
                         || PosterLibraryPath.iso(c.getString(5)) && c.getString(14).isEmpty()) continue;
                 FolderMediaHelper.SiblingItem sibling = new FolderMediaHelper.SiblingItem(
                         c.getString(4), c.getString(5), c.getString(6), c.getString(7), false, c.getLong(8), "", "", c.getLong(15));
@@ -375,7 +376,8 @@ final class PosterLibrary extends SQLiteOpenHelper {
                     location = new PosterLibraryPath(i.folderPath);
                     directories.put(i.folderPath, location);
                 }
-                if (!location.accepts(i.name, !i.parsed.episodeBadge.isEmpty())
+                if (PosterLibraryPath.localArtifact(i.mode, i.name, i.size)
+                        || !location.accepts(i.name, !i.parsed.episodeBadge.isEmpty())
                         || PosterLibraryPath.iso(i.name) && i.disc.isEmpty()) continue;
                 values.clear();
                 values.put("file", i.storageKey);
@@ -615,6 +617,17 @@ final class PosterLibrary extends SQLiteOpenHelper {
         }
     }
     static int countVideos(Context c, Folder root) {
+        if (CoreBridge.DRIVE_LOCAL.equals(root.mode)) {
+            int count = 0;
+            try (Cursor row = store(c).getReadableDatabase().rawQuery(
+                    "SELECT f.name,f.size FROM membership m JOIN files f ON f.file=m.file WHERE m.root=? AND f.video=1",
+                    new String[]{root.key()})) {
+                while (row.moveToNext()) {
+                    if (!PosterLibraryPath.localArtifact(root.mode, row.getString(0), row.getLong(1))) count++;
+                }
+            }
+            return count;
+        }
         try (Cursor row = store(c).getReadableDatabase().rawQuery(
                 "SELECT count(*) FROM membership m JOIN files f ON f.file=m.file WHERE m.root=? AND f.video=1",
                 new String[]{root.key()})) {
@@ -682,6 +695,7 @@ final class PosterLibrary extends SQLiteOpenHelper {
                 new String[]{item.mode, item.scope, item.folderId})) {
             while (c.moveToNext()) {
                 String name = c.getString(1);
+                if (PosterLibraryPath.localArtifact(item.mode, name, c.getLong(4))) continue;
                 String path = c.getString(9);
                 if (path.isEmpty()) path = PosterLibraryPath.folder(item.mode, item.folderId, c.getString(10));
                 PosterLibraryPath location = locations.get(path);

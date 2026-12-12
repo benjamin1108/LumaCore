@@ -495,8 +495,14 @@ public final class XunleiAuth {
         return token;
     }
 
+    private static final Object REFRESH_LOCK = new Object();
+
+    static final class LoginExpired extends IOException {
+        LoginExpired() { super("迅雷登录已失效，请重新扫码登录。"); }
+    }
+
     private static Session refreshAccessToken(Context context, Session current) throws IOException {
-        if (current.refreshToken.isEmpty()) throw new IOException("缺少刷新令牌，请重新扫码登录。");
+        if (current.refreshToken.isEmpty()) throw new LoginExpired();
         JSONObject body = new JSONObject();
         try {
             body.put("grant_type", "refresh_token");
@@ -527,6 +533,16 @@ public final class XunleiAuth {
         return updated;
     }
 
+    static boolean refreshRejected(int http, JSONObject reply) {
+        if (http == 401) return true;
+        if (reply == null || http >= 500 || http == 429) return false;
+        String error = reply.optString("error");
+        String detail = reply.optString("error_description").toLowerCase(Locale.ROOT);
+        return "invalid_grant".equals(error) || "invalid_refresh_token".equals(error)
+                || "refresh_token_expired".equals(error) || detail.contains("invalid refresh token")
+                || detail.contains("refresh token is invalid") || detail.contains("refresh token expired");
+    }
+
     private static JSONObject postJson(String url, String deviceId, JSONObject payload, String captchaToken)
             throws IOException {
         Request.Builder b = baseRequest(url, deviceId)
@@ -537,6 +553,8 @@ public final class XunleiAuth {
         try (Response res = RAW_HTTP.newCall(b.build()).execute()) {
             String raw = res.body() == null ? "" : res.body().string();
             JSONObject json = parseJsonSafe(raw);
+            if ("refresh_token".equals(payload.optString("grant_type")) && refreshRejected(res.code(), json))
+                throw new LoginExpired();
             if (!res.isSuccessful() || json == null) {
                 String desc = json == null ? "" : json.optString("error_description", json.optString("error", ""));
                 throw new IOException(desc.isEmpty() ? "迅雷服务请求失败（HTTP " + res.code() + "）。" : desc);
@@ -633,12 +651,16 @@ public final class XunleiAuth {
             return session;
         }
 
-        private synchronized Session refreshToken() {
-            try {
-                session = refreshAccessToken(appContext, session);
+        private synchronized Session refreshToken(Session rejected) throws IOException {
+            // Catalog, artwork and playback use different clients. Do not exchange
+            // a rotating refresh token twice, or use another account's session.
+            synchronized (REFRESH_LOCK) {
+                Session latest = loadSession(appContext);
+                if (latest == null) throw new LoginExpired();
+                if (!latest.libraryScope.equals(rejected.libraryScope)) throw new IOException("迅雷账号已切换");
+                session = latest.accessToken.equals(rejected.accessToken)
+                        ? refreshAccessToken(appContext, latest) : latest;
                 return session;
-            } catch (Exception e) {
-                return null;
             }
         }
 
@@ -663,17 +685,17 @@ public final class XunleiAuth {
                 String errName = errJson == null ? "" : errJson.optString("error", "");
 
                 if (errCode == 9 || "captcha_invalid".equals(errName)) {
-                    Session next = refreshCaptcha(action);
+                    active = refreshCaptcha(action);
                     response.close();
-                    response = chain.proceed(decorate(original, next));
+                    response = chain.proceed(decorate(original, active));
                     if (response.isSuccessful()) return response;
                     continue;
                 }
                 if (httpCode == 401 || errCode == 4122 || errCode == 4121 || errCode == 10 || errCode == 16) {
-                    Session next = refreshToken();
-                    if (next == null) return response;
                     response.close();
-                    response = chain.proceed(decorate(original, next));
+                    // An unreachable refresh service is not a rejected login.
+                    active = refreshToken(active);
+                    response = chain.proceed(decorate(original, active));
                     if (response.isSuccessful()) return response;
                     continue;
                 }

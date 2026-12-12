@@ -6,6 +6,10 @@ Production-grade Android TV cloud-drive & 4K home-theater player powered by **Lu
 
 iPadOS 和 tvOS 的原生预览版位于 `apple/`，共用影片归并、目录、同步和系统播放器。iPad 另支持系统文件选择器。两个 Xcode 目标、签名安装步骤和家庭局域网验收片源见 [Apple 版安装说明](apple/README.md)。
 
+## Android TV 验收
+
+[待测试与待验证问题](docs/android-tv-verification.md)记录了 SHIELD 上的播放故障、尚未确认的原因，以及网盘重登录、本机小文件过滤和旧片库升级的复测步骤。
+
 ## 海报墙
 
 打开流光即可浏览已登录的迅雷、夸克，以及电视允许访问的本机视频、授权文件夹和收藏串流。应用每次启动或从后台回到前台都会核对片源。海报墙的「同步状态」可查看进度，也可通过「设置 → 同步片库 → 立即同步」手动更新。一个来源完整扫描成功后，会从海报墙移除已删除的片源，同一作品的其他版本仍可播放。

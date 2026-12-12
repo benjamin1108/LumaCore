@@ -21,7 +21,7 @@ public final class PosterLibraryChecks {
 
     private static FolderMediaHelper.SiblingItem entry(String name, boolean directory) {
         return new FolderMediaHelper.SiblingItem(name, name, "", directory ? "" : "file:///fixture/" + name,
-                directory, directory ? 0 : 123);
+                directory, directory ? 0 : 123_000);
     }
 
     private static PosterLibraryScanner.Page page(boolean more, String cursor, FolderMediaHelper.SiblingItem... entries) {

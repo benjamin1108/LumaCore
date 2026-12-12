@@ -606,10 +606,11 @@ public final class MainActivity extends Activity implements CastSession.Listener
         XunleiAuth.Session xl = XunleiAuth.loadSession(this);
         TvFocusFrame xlCard = createLargeManageCard(
                 "迅雷云盘",
-                xl != null ? ("已登录：" + (TextUtils.isEmpty(xl.displayName) ? xl.userId : xl.displayName)) : "未连接账号",
+                CloudLogin.needsLogin(CoreBridge.DRIVE_XUNLEI) ? "登录已失效，请重新登录"
+                        : xl != null ? ("已登录：" + (TextUtils.isEmpty(xl.displayName) ? xl.userId : xl.displayName)) : "未连接账号",
                 "",
                 LumaIcons.XUNLEI,
-                xl != null ? "进入迅雷目录" : "扫码 / 密码登录",
+                CloudLogin.needsLogin(CoreBridge.DRIVE_XUNLEI) ? "重新扫码登录" : xl != null ? "进入迅雷目录" : "扫码 / 密码登录",
                 () -> openCloudOrAuth(CoreBridge.DRIVE_XUNLEI),
                 () -> startActivity(new Intent(this, AuthActivity.class)
                         .putExtra(AuthActivity.EXTRA_DRIVE, CoreBridge.DRIVE_XUNLEI)));
@@ -620,10 +621,11 @@ public final class MainActivity extends Activity implements CastSession.Listener
         QuarkDrive.Session qk = QuarkDrive.loadSession(this);
         TvFocusFrame qkCard = createLargeManageCard(
                 "夸克网盘",
-                qk != null ? ("已登录：" + (TextUtils.isEmpty(qk.displayName) ? "夸克会员" : qk.displayName)) : "未连接账号",
+                CloudLogin.needsLogin(CoreBridge.DRIVE_QUARK) ? "登录已失效，请重新登录"
+                        : qk != null ? ("已登录：" + (TextUtils.isEmpty(qk.displayName) ? "夸克会员" : qk.displayName)) : "未连接账号",
                 "",
                 LumaIcons.QUARK,
-                qk != null ? "进入夸克目录" : "手机夸克扫码登录",
+                CloudLogin.needsLogin(CoreBridge.DRIVE_QUARK) ? "重新扫码登录" : qk != null ? "进入夸克目录" : "手机夸克扫码登录",
                 () -> openCloudOrAuth(CoreBridge.DRIVE_QUARK),
                 () -> startActivity(new Intent(this, AuthActivity.class)
                         .putExtra(AuthActivity.EXTRA_DRIVE, CoreBridge.DRIVE_QUARK)));
@@ -1156,6 +1158,10 @@ public final class MainActivity extends Activity implements CastSession.Listener
     // =========================================================================
 
     private void openCloudOrAuth(String driveId) {
+        if (CloudLogin.needsLogin(driveId)) {
+            CloudLogin.authorize(this, driveId);
+            return;
+        }
         boolean loggedIn = CoreBridge.DRIVE_XUNLEI.equals(driveId)
                 ? XunleiAuth.hasSession(this)
                 : QuarkDrive.hasSession(this);
@@ -1216,7 +1222,8 @@ public final class MainActivity extends Activity implements CastSession.Listener
                     });
                 } catch (Exception e) {
                     LumaApp.runMain(() -> {
-                        if (generation == historyLaunchGeneration && foreground && !isFinishing())
+                        if (generation == historyLaunchGeneration && foreground && !isFinishing()
+                                && !CloudLogin.playbackFailed(this, drive, e))
                             TvNotice.show(this, "网盘未提供当前文件的播放地址，请检查来源或同步片库");
                     });
                 }

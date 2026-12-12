@@ -173,6 +173,12 @@ final class PosterAutoSync {
                 if (job == null) { job = new Job(root); jobs.put(root.key(), job); }
                 if (job.active) {
                     if (repeatIfActive) job.repeat = true;
+                    else if (force && CloudLogin.cloud(root.mode)) {
+                        // Returning from the launcher during a long scan must still
+                        // validate the session now, without starting another full scan.
+                        int check = CloudLogin.generation(root.mode);
+                        LumaApp.runIo(() -> verifyRoot(c, root, check));
+                    }
                     continue;
                 }
                 if (cached) {
@@ -191,7 +197,17 @@ final class PosterAutoSync {
         scheduleNext(RETRY_MS);
     }
 
+    private static void verifyRoot(Context c, PosterLibrary.Folder root, int check) {
+        try {
+            new PosterDirectories(c, root.mode).read(root.id, "", 1, new CancellationSignal());
+            CloudLogin.checked(root.mode, check, true);
+        } catch (Exception error) {
+            if (CloudLogin.expired(error)) CloudLogin.checked(root.mode, check, false);
+        }
+    }
+
     private static void scan(Context c, Job job) {
+        int check = CloudLogin.generation(job.root.mode);
         PosterLibrary.Folder root = job.root;
         Object ticket = PosterLibrary.begin(root);
         String result;
@@ -210,6 +226,9 @@ final class PosterAutoSync {
                 if (!root.scope.equals(PosterLibrary.account(c, root.mode))) {
                     throw new java.util.concurrent.CancellationException();
                 }
+                // The first real, authenticated root listing doubles as the startup
+                // check, so the normal launch path makes no redundant network call.
+                if (page == 1 && root.id.equals(folder)) CloudLogin.checked(root.mode, check, true);
                 return data;
             }, discs, job.cancel::throwIfCanceled, (folders, videos) -> {
                 synchronized (PosterAutoSync.class) { job.directories = folders; job.videos = videos; }
@@ -231,6 +250,7 @@ final class PosterAutoSync {
         } catch (android.os.OperationCanceledException | java.util.concurrent.CancellationException e) {
             result = "同步已取消";
         } catch (Exception e) {
+            if (CloudLogin.expired(e)) CloudLogin.checked(root.mode, check, false);
             result = "同步失败 · " + failureReason(e);
         } finally { PosterLibrary.end(root, ticket); }
         synchronized (PosterAutoSync.class) {
@@ -246,13 +266,8 @@ final class PosterAutoSync {
     }
 
     private static String failureReason(Exception error) {
+        if (CloudLogin.expired(error)) return "网盘授权已失效，请重新登录";
         for (Throwable cause = error; cause != null; cause = cause.getCause()) {
-            if (cause instanceof dev.luma.tv.drive.QuarkDrive.AuthExpiredException
-                    || cause instanceof PosterDirectories.XunleiUnauthedException) return "网盘授权已失效，请重新连接";
-            if (cause instanceof dev.luma.tv.drive.XunleiCatalog.HttpFailure) {
-                int status = ((dev.luma.tv.drive.XunleiCatalog.HttpFailure) cause).status;
-                if (status == 401 || status == 403) return "网盘授权已失效，请重新连接";
-            }
             if (cause instanceof java.net.SocketTimeoutException) return "连接超时，将自动重试";
             if (cause instanceof java.net.UnknownHostException || cause instanceof java.net.ConnectException) {
                 return "无法连接片源，将自动重试";

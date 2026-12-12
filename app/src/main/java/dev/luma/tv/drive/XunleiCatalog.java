@@ -216,6 +216,8 @@ public final class XunleiCatalog {
         Response response;
         try {
             response = client.newCall(request).execute();
+        } catch (XunleiAuth.LoginExpired expired) {
+            throw new HttpFailure(401);
         } catch (IOException e) {
             throw new IOException("无法连接网盘目录服务。", e);
         }

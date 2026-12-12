@@ -151,7 +151,7 @@ public final class CoreBridge {
             throws IOException {
         if (DRIVE_XUNLEI.equals(driveId)) {
             XunleiCatalog catalog = XunleiAuth.restoreCatalog(context);
-            if (catalog == null) throw new IOException("迅雷云盘未登录或会话已失效，请重新扫码。");
+            if (catalog == null) throw new PosterDirectories.XunleiUnauthedException("迅雷云盘未登录或会话已失效，请重新扫码。");
             List<XunleiCatalog.Variant> list = catalog.variants(fileId, space == null ? "" : space);
             if (list.isEmpty()) throw new IOException("该迅雷文件暂无可用播放地址。");
             XunleiCatalog.Variant chosen = null;

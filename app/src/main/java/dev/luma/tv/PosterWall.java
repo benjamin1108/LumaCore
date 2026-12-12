@@ -912,7 +912,9 @@ final class PosterWall {
                 activity.runOnUiThread(() -> {
                     if (request != playTicket) return;
                     resolvingPlay = false;
-                    if (!closed) TvNotice.show(activity, "无法打开文件，请检查来源连接或登录状态");
+                    if (closed || !observing) return;
+                    if (!CloudLogin.playbackFailed(activity, item.mode, e))
+                        TvNotice.show(activity, "无法打开文件，请检查来源连接或文件权限");
                 });
             }
         });

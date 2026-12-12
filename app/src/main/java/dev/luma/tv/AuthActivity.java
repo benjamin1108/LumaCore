@@ -476,7 +476,7 @@ public final class AuthActivity extends Activity {
         }
 
         if (reauthorize) {
-            tvSubtitle.setText("网盘登录已失效，请重新授权。成功后将返回当前目录。");
+            tvSubtitle.setText("请重新扫码登录。成功后将返回上一页并同步片库。");
         } else if (hasSession) {
             tvSubtitle.setText("当前已登录账号：" + (TextUtils.isEmpty(nick) ? "已授权用户" : nick)
                     + "。你可以直接进入网盘目录，或重新扫码切换账号。");
@@ -691,6 +691,7 @@ public final class AuthActivity extends Activity {
         } else {
             QuarkDrive.clearSession(this);
         }
+        CloudLogin.connected(activeDrive);
         syncProviderLabels();
         startQrSession();
     }
@@ -698,6 +699,8 @@ public final class AuthActivity extends Activity {
     private void onLoginSuccess(String driveId) {
         pollGeneration.incrementAndGet();
         setStepVisualState(4);
+        CloudLogin.connected(driveId);
+        PosterAutoSync.manualSync(this);
         setResult(RESULT_OK, new Intent().putExtra(EXTRA_DRIVE, driveId));
         if (openBrowserOnSuccess) {
             openDriveBrowserAndFinish();

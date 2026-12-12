@@ -1387,7 +1387,11 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 if (gen != mediaSessionGen.get()) return;
                 LumaApp.runMain(() -> {
                     if (gen != mediaSessionGen.get()) return;
-                    showPlaybackError("无法取得云盘播放地址，请检查网络连接和网盘登录状态");
+                    if (CloudLogin.playbackFailed(this, drive, e)) {
+                        showPlaybackError("网盘登录已失效，重新登录后请重试播放");
+                    } else {
+                        showPlaybackError("无法取得云盘播放地址，请检查网络连接和文件权限");
+                    }
                 });
             }
         });

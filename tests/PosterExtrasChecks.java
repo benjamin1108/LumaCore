@@ -43,14 +43,15 @@ final class PosterExtrasChecks {
             check(!PosterExtras.filename(name), "main feature hidden: " + name);
         }
         scans();
+        tinyFiles();
         oldLibrary(context);
         numberedLibrary(context);
         streams(context);
         System.out.println("PASS extras filtering across scans, cached versions, episode queues and saved streams");
     }
 
-    private static FolderMediaHelper.SiblingItem file(String name, boolean directory, long size) {
-        return new FolderMediaHelper.SiblingItem(name, name, "", "", directory, size);
+    private static FolderMediaHelper.SiblingItem file(String name, boolean directory, long kib) {
+        return new FolderMediaHelper.SiblingItem(name, name, "", "", directory, kib * 1024L);
     }
 
     private static PosterLibraryScanner.Page page(FolderMediaHelper.SiblingItem... entries) {
@@ -67,7 +68,7 @@ final class PosterExtrasChecks {
                         file("Dont.Breathe.Extras-Grym", true, 0), file("Saw.Extras-Grym", true, 0), file("Featurettes", true, 0));
                 check(id.equals("Festival.2024"), "scanner descended into an extras subtree: " + id);
                 return page(file("Festival.2024.1080p.mkv", false, 7),
-                        file("Festival.2024.2160p.REMUX.Sample.mkv", false, 3_000_000_000L),
+                        file("Festival.2024.2160p.REMUX.Sample.mkv", false, 3_000_000L),
                         file("Festival.2024.zh.srt", false, 50));
             }, () -> {}, (dirs, videos) -> counted[0] = videos);
             check(counted[0] == 1 && items.size() == 2, "progress counts feature only and retains sidecar: " + mode);
@@ -86,8 +87,31 @@ final class PosterExtrasChecks {
 
     private static PosterLibrary.Item local(PosterLibrary.Folder folder, String name, String uri) {
         MediaTitleParser.Info parsed = MediaTitleParser.parse(name);
-        return new PosterLibrary.Item(folder, new FolderMediaHelper.SiblingItem(uri, name, "", uri, false, 64),
+        return new PosterLibrary.Item(folder, new FolderMediaHelper.SiblingItem(uri, name, "", uri, false, 64 * 1024),
                 parsed, parsed.cleanTitle, parsed.year);
+    }
+
+    static void tinyFiles() throws Exception {
+        String local = CoreBridge.DRIVE_LOCAL;
+        for (String id : Arrays.asList(PosterDirectories.LOCAL_MEDIASTORE_ALL, "/storage/ABCD-1234", "saf:fixture")) {
+            PosterLibrary.Folder root = new PosterLibrary.Folder(local, "local", id, "Movies", "", true, "Movies");
+            FolderMediaHelper.SiblingItem tiny = new FolderMediaHelper.SiblingItem("shadow", "Feature.2024.mkv",
+                    "", "file:///shadow.mkv", false, 1024);
+            FolderMediaHelper.SiblingItem movie = new FolderMediaHelper.SiblingItem("movie", tiny.name,
+                    "", "file:///real.mkv", false, 4_000_000_000L);
+            int[] counted = {0};
+            List<PosterLibrary.Item> files = PosterLibraryScanner.collect(root, "", (folder, cursor, n) ->
+                    page(tiny, movie, file("._Feature.2024.mkv", false, 16), file("Feature.2024.zh.srt", false, 1)),
+                    () -> {}, (dirs, videos) -> counted[0] = videos);
+            check(files.size() == 2 && counted[0] == 1 && files.get(0).id.equals("movie")
+                    && files.get(1).name.endsWith(".srt"), "retain real file and small subtitle " + id);
+        }
+        check(PosterLibraryPath.localArtifact(local, "a.mp4", 4096)
+                && !PosterLibraryPath.localArtifact(local, "a.mp4", 4097)
+                && !PosterLibraryPath.localArtifact(local, "a.mp4", 0)
+                && !PosterLibraryPath.localArtifact(local, "a.mp4", -1)
+                && !PosterLibraryPath.localArtifact(CoreBridge.DRIVE_XUNLEI, "a.mp4", 1024),
+                "tiny local videos only, retain unknown sizes and cloud entries");
     }
 
     private static void numberedLibrary(Context context) throws Exception {
@@ -97,7 +121,7 @@ final class PosterExtrasChecks {
         String one = "【clips.example】 (1).mp4", two = "【clips.example】 (2).mp4", three = "【clips.example】 (3).mp4";
         PosterLibraryScanner.walk(root, "", (id,cursor,number)->{
             if (number == 1) return new PosterLibraryScanner.Page(Arrays.asList(
-                    file(one,false,9),file("1917.mkv",false,75),file("本店有海量高清片库可供代拷.mp4",false,4)), "next", true);
+                    file(one,false,9),file("1917.mkv",false,75),file("本店有海量高清片库可供代拷.mp4",false,40)), "next", true);
             check(delivered.size() == 1 && delivered.get(0).name.equals("1917.mkv"),
                     "ordinary film appears on page one; candidate never flashes on the wall");
             return page(file(three,false,7),file(two,false,3),file("IMG_0001.MOV",false,20),
@@ -147,10 +171,12 @@ final class PosterExtrasChecks {
         String subdirectory = "primary%3AMovies%2FSaw.Extras-Grym%2FDisc2";
         PosterLibrary.Folder saf = new PosterLibrary.Folder("local", "local", "saf:" + tree + subdirectory, "Disc2");
         PosterLibrary.Item safBonus = local(saf, "Production.mkv", tree + subdirectory + "%2FProduction.mkv");
+        PosterLibrary.Item shadow = new PosterLibrary.Item(root, new FolderMediaHelper.SiblingItem(
+                "shadow", first.name, "", "file:///archive/shadow.mkv", false, 1024), first.parsed, first.title, first.year);
         // Write raw records exactly as a previous scan could have left them. Do not pass them through today's scanner.
         try (SQLiteDatabase db = SQLiteDatabase.openDatabase(context.getDatabasePath("poster-library.db").getPath(),
                 null, SQLiteDatabase.OPEN_READWRITE)) {
-            for (PosterLibrary.Item item : Arrays.asList(oldSample, oldExtra, interview, safBonus)) {
+            for (PosterLibrary.Item item : Arrays.asList(oldSample, oldExtra, interview, safBonus, shadow)) {
                 db.execSQL("INSERT INTO files(file,mode,scope,folder,folder_name,id,name,space,uri,size,video,title,year,season,episode)"
                         + " VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?)", new Object[]{item.key, item.mode, item.scope, item.folderId,
                         item.folderName, item.id, item.name, item.space, item.directUri, item.size, item.title, item.year,
@@ -163,6 +189,11 @@ final class PosterExtrasChecks {
         check(visible.contains(first.key) && visible.contains(second.key) && !visible.contains(oldSample.key)
                 && !visible.contains(oldExtra.key) && !visible.contains(interview.key) && !visible.contains(safBonus.key),
                 "old SQLite cache filtered before rescanning, including encoded SAF ancestry");
+        check(!visible.contains(shadow.key), "no same-name 1 KiB edition in previously saved library");
+        try {
+            PosterLibrary.playIntent(context, shadow, true);
+            throw new AssertionError("stale tiny edition launched");
+        } catch (IOException expected) { /* The real file remains available. */ }
         Intent playback = PosterLibrary.playIntent(context, first, true);
         check(Arrays.asList(first.name, second.name).equals(
                 playback.getStringArrayListExtra(FolderMediaHelper.EXTRA_PLAYLIST_TITLES)), "cached sample excluded from auto-next");

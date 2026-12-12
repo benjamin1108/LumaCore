@@ -72,6 +72,12 @@ public final class QuarkFolderChecks {
             QuarkDrive.parsePage(new JSONObject(), 1);
             throw new AssertionError("invalid directory silently empty");
         } catch (IOException expected) { count++; }
+        check(XunleiAuth.refreshRejected(400, new JSONObject().put("error_description", "Invalid refresh token"))
+                && XunleiAuth.refreshRejected(400, new JSONObject().put("error", "invalid_grant"))
+                && XunleiAuth.refreshRejected(401, null), "refresh credentials rejected");
+        check(!XunleiAuth.refreshRejected(503, null) && !XunleiAuth.refreshRejected(429, null)
+                && !XunleiAuth.refreshRejected(400, new JSONObject().put("error", "space_token_required")),
+                "temporary service failure and space errors do not expire login");
         reply(401, "", QuarkDrive.AuthExpiredException.class, "HTTP session expired");
         reply(403, "", QuarkDrive.AuthExpiredException.class, "HTTP unauthorized");
         reply(200, "{\"code\":31001}", QuarkDrive.AuthExpiredException.class, "JSON session expired");

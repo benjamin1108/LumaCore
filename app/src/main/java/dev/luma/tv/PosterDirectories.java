@@ -79,7 +79,15 @@ final class PosterDirectories {
         }
 
         // MODE_LOCAL
-        return new PosterLibraryScanner.Page(listLocalDirectory(folderId, scan), "", false);
+        List<FolderMediaHelper.SiblingItem> local = listLocalDirectory(folderId, scan);
+        if (scan == null) {
+            // Directory browsing bypasses PosterLibraryScanner.
+            for (FolderMediaHelper.SiblingItem row : local) {
+                if (!PosterLibraryPath.localArtifact(mode, row.name, row.directory ? 0 : row.size)) out.add(row);
+            }
+            return new PosterLibraryScanner.Page(out, "", false);
+        }
+        return new PosterLibraryScanner.Page(local, "", false);
     }
 
     private List<FolderMediaHelper.SiblingItem> listLocalDirectory(String folderId, CancellationSignal scan) throws IOException {

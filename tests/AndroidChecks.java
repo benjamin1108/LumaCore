@@ -17,6 +17,7 @@ public final class AndroidChecks {
             BluRayPlaylistChecks.main(new String[0]);
             DiscImageChecks.main(new String[0]);
             DiscTransportChecks.run(args[0]);
+            CloudLoginChecks.run();
             QuarkFolderChecks.main(args);
             SubtitleSearchChecks.main(args);
             SidecarSubtitleChecks.run();
