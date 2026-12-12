@@ -37,7 +37,8 @@ final class PosterWallDetail {
         wall.background(wall.root, title.name(), title.value("backdrop"), title.value("backdropOriginal"),
                 file, title.progress.get(file.key));
         LinearLayout content = wall.column();
-        content.setGravity(Gravity.BOTTOM);
+        // Keep the heading anchored when a version has fewer badges or no synopsis.
+        content.setGravity(Gravity.TOP | Gravity.START);
         content.setPadding(wall.px(52), wall.px(32), wall.px(40), wall.px(38));
         wall.root.addView(content, new FrameLayout.LayoutParams(FULL, FULL));
         line(content, PosterWallTitle.join("   ·   ", title.series ? "剧集" : "电影", title.value("collection"),
