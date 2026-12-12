@@ -27,9 +27,9 @@ final class OnlineSubtitleRanking {
         return result == null ? SubtitleTimeline.Match.NONE : result;
     }
 
-    OnlineSubtitleRanking(List<Hit> candidates, List<SubtitleTimeline.Point> reference, Current current) {
+    OnlineSubtitleRanking(List<Hit> candidates, SubtitleTimeline.Reference reference, Current current) {
         hits = new ArrayList<>(candidates);
-        if (reference.size() < 3 || hits.isEmpty()) return;
+        if (reference.size < 3 || hits.isEmpty()) return;
         ExecutorCompletionService<Result> tasks = new ExecutorCompletionService<>(WORKERS);
         List<Future<Result>> pending = new ArrayList<>();
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
@@ -48,7 +48,7 @@ final class OnlineSubtitleRanking {
                 try {
                     Result result = ready.get();
                     matches.put(result.hit, result.fit);
-                    if (result.fit.exact() && result.fit.count == reference.size() && result.fit.error <= 50)
+                    if (result.fit.exact() && result.fit.count == reference.size && result.fit.error <= 50)
                         perfect = true;
                 } catch (java.util.concurrent.ExecutionException ignored) {
                     // An unreadable prefix must not remove a manual download option.
@@ -65,9 +65,9 @@ final class OnlineSubtitleRanking {
     private static final class Result {
         final Hit hit;
         final SubtitleTimeline.Match fit;
-        Result(Hit hit, List<SubtitleTimeline.Point> reference) throws IOException {
+        Result(Hit hit, SubtitleTimeline.Reference reference) throws IOException {
             this.hit = hit;
-            fit = SubtitleTimeline.match(reference, SidecarSubtitle.parse(SubtitleSearch.opening(hit)).timeline());
+            fit = reference.match(SidecarSubtitle.parse(SubtitleSearch.opening(hit)).timeline());
         }
     }
 }

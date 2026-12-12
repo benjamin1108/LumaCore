@@ -28,21 +28,27 @@ import java.util.Map;
 final class EmbeddedSubtitleTimeline implements ExtractorsFactory {
     private final DefaultExtractorsFactory delegate = new DefaultExtractorsFactory();
     private final Map<Integer, List<SubtitleTimeline.Point>> tracks = new LinkedHashMap<>();
-    private volatile List<SubtitleTimeline.Point> opening = Collections.emptyList();
+    private SubtitleTimeline.Reference snapshot;
 
-    List<SubtitleTimeline.Point> anchors() { return opening; }
+    synchronized SubtitleTimeline.Reference reference() {
+        if (snapshot == null) snapshot = new SubtitleTimeline.Reference(tracks.values());
+        return snapshot;
+    }
 
-    synchronized void sample(int id, long startMs, long endMs) {
-        if (opening.size() >= SubtitleTimeline.ANCHORS) return;
+    synchronized boolean sample(int id, long startMs, long endMs) {
         List<SubtitleTimeline.Point> points = tracks.get(id);
         if (points == null) {
+            if (tracks.size() >= 64) return true;
             points = new ArrayList<>();
             tracks.put(id, points);
         }
+        int previous = points.size();
+        if (previous >= SubtitleTimeline.ANCHORS) return true;
         SubtitleTimeline.add(points, startMs, endMs);
-        // Never combine times from different translations or a sparse signs track.
-        if (points.size() > opening.size())
-            opening = Collections.unmodifiableList(new ArrayList<>(points));
+        // A faster language can reach eight lines before other tracks finish
+        // their first sentence. Each track has its own budget.
+        if (points.size() != previous) snapshot = null;
+        return points.size() >= SubtitleTimeline.ANCHORS;
     }
 
     @Override public Extractor[] createExtractors() {
@@ -78,7 +84,7 @@ final class EmbeddedSubtitleTimeline implements ExtractorsFactory {
                         TrackOutput real = super.track(id, type);
                         if (type != C.TRACK_TYPE_TEXT) return real;
                         return new ForwardingTrackOutput(real) {
-                            private boolean cues, skip;
+                            private boolean cues, skip, complete;
                             private byte[] encoded;
                             @Override public void format(Format format) {
                                 cues = MimeTypes.APPLICATION_MEDIA3_CUES.equals(format.sampleMimeType);
@@ -95,7 +101,7 @@ final class EmbeddedSubtitleTimeline implements ExtractorsFactory {
                                 super.sampleData(data, length);
                             }
                             private void capture(ParsableByteArray bytes, int length) {
-                                if (!skip && cues && opening.size() < SubtitleTimeline.ANCHORS
+                                if (!skip && cues && !complete
                                         && length > 0 && length <= 8192 && bytes.bytesLeft() >= length) {
                                     encoded = new byte[length];
                                     System.arraycopy(bytes.getData(), bytes.getPosition(), encoded, 0, length);
@@ -105,8 +111,7 @@ final class EmbeddedSubtitleTimeline implements ExtractorsFactory {
                                 super.sampleMetadata(timeUs, flags, size, offset, crypto);
                                 byte[] data = encoded;
                                 encoded = null;
-                                if (skip || crypto != null || size <= 0 || timeUs < inUs || timeUs >= outUs
-                                        || opening.size() >= SubtitleTimeline.ANCHORS) return;
+                                if (skip || complete || crypto != null || size <= 0 || timeUs < inUs || timeUs >= outUs) return;
                                 long start = (baseUs + timeUs - inUs) / 1000;
                                 long end = -1;
                                 if (data != null && data.length == size && offset == 0) {
@@ -118,7 +123,7 @@ final class EmbeddedSubtitleTimeline implements ExtractorsFactory {
                                         // Formats without a decoded duration still provide presentation times.
                                     }
                                 }
-                                sample(id, start, end);
+                                complete = sample(id, start, end);
                             }
                         };
                     }

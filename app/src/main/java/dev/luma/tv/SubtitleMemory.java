@@ -59,6 +59,17 @@ final class SubtitleMemory {
         return put(put(new JSONObject(), "type", type), "ref", reference);
     }
 
+    // 3.1.4 persisted a timing estimate even when later tracks disproved it.
+    // Restore the same file, but only trust timing observed in this playback.
+    static boolean clearLegacyAlignment(JSONObject choice) {
+        if (!ONLINE.equals(choice.optString("type"))) return false;
+        boolean legacy = choice.has("alignedMs") || choice.has("anchors") || choice.has("durationMs");
+        choice.remove("alignedMs");
+        choice.remove("anchors");
+        choice.remove("durationMs");
+        return legacy;
+    }
+
     static JSONObject put(JSONObject object, String name, String value) {
         try { return object.put(name, value); }
         catch (JSONException e) { throw new IllegalArgumentException(e); }

@@ -75,28 +75,84 @@ final class SidecarSubtitleChecks {
             if (i != 3) SubtitleTimeline.add(delayed, t + 2200 + (i % 2 * 20), t + 3800);
             SubtitleTimeline.add(early, t - 3500, t - 1900);
         }
-        java.util.List<SubtitleTimeline.Point> first = timeline.anchors();
-        check(first.size() == 8 && first.get(0).start == times[0], "separate streams and ignore duplicate cue positions");
-        SubtitleTimeline.Match clear = SubtitleTimeline.match(first, exact);
-        SubtitleTimeline.Match lag = SubtitleTimeline.match(first, delayed);
-        SubtitleTimeline.Match lead = SubtitleTimeline.match(first, early);
+        SubtitleTimeline.Reference first = timeline.reference();
+        check(first.size == 8 && first == timeline.reference(), "bounded stable snapshot");
+        SubtitleTimeline.Match clear = first.match(exact);
+        SubtitleTimeline.Match lag = first.match(delayed);
+        SubtitleTimeline.Match lead = first.match(early);
         check(clear.exact() && clear.count == 8 && clear.compare(lag) < 0 && clear.compare(lead) < 0,
                 "prefer aligned dialogue over translated alternatives");
         check(lag.count == 7 && Math.abs(lag.shift + 2200) <= 20, "skip credits and missing line, correct late captions");
         check(lead.count == 8 && lead.shift == 3500, "delay captions that run early");
-        check(SubtitleTimeline.match(java.util.Collections.emptyList(), early).count == 0
-                && SubtitleTimeline.match(first.subList(0, 2), early).count == 0,
+        EmbeddedSubtitleTimeline shortTrack = new EmbeddedSubtitleTimeline();
+        check(shortTrack.reference().match(early).count == 0, "no embedded subtitles");
+        for (int i = 0; i < 2; i++) shortTrack.sample(1, times[i], times[i] + 1600);
+        check(shortTrack.reference().match(early).count == 0,
                 "no embedded timeline or insufficient evidence leaves online timings alone");
         SidecarSubtitle translated = SidecarSubtitle.parse(
                 "1\n00:00:08,100 --> 00:00:09,700\nA\n\n2\n00:00:10,800 --> 00:00:12,400\nB\n\n"
                 + "3\n00:00:16,600 --> 00:00:18,200\nC\n\n4\n00:00:18,800 --> 00:00:20,400\nD\n");
-        SubtitleTimeline.Match adjust = SubtitleTimeline.match(first.subList(0, 4), translated.timeline());
+        for (int i = 2; i < 4; i++) shortTrack.sample(1, times[i], times[i] + 1600);
+        SubtitleTimeline.Match adjust = shortTrack.reference().match(translated.timeline());
         check(adjust.shift == -3000 && translated.cuesAt(5200, adjust.shift).size() == 1
                 && translated.cuesAt(5200, 0).isEmpty(), "correct direction at playback without mutating file times");
-        check(SubtitleTimeline.match(first, Arrays.asList(new SubtitleTimeline.Point(5100, 5500),
+        check(first.match(Arrays.asList(new SubtitleTimeline.Point(5100, 5500),
                 new SubtitleTimeline.Point(8000, 13000), new SubtitleTimeline.Point(15800, 25000),
                 new SubtitleTimeline.Point(36000, 36500))).count == 0, "unrelated cut never gets a speculative offset");
+        for (int i = 4; i < 8; i++) shortTrack.sample(1, times[i], times[i] + 1600);
+        check(shortTrack.reference().match(translated.timeline()).count == 0,
+                "later contradictory cues cancel an early estimate");
+        checkEpisodeTiming();
         System.out.println("PASS embedded subtitle anchors, online ranking, signed offset and fallback");
+    }
+
+    private static List<SubtitleTimeline.Point> starts(long... times) {
+        List<SubtitleTimeline.Point> result = new java.util.ArrayList<>();
+        for (long t : times) SubtitleTimeline.add(result, t, -1);
+        return result;
+    }
+
+    private static void checkEpisodeTiming() {
+        // Only timestamps from the Sony S3E2 reproduction. The first track to
+        // reach eight cues (Japanese) used to match five later lines at -79.329 s.
+        long[] ja = {12471, 14723, 28320, 29196, 32366, 33408, 35410, 36620};
+        long[] zh = {12513, 13597, 15265, 28278, 30697, 32406, 35494};
+        List<SubtitleTimeline.Point> raw = starts(12510, 13510, 15180, 28270, 30610, 32320,
+                35490, 38080, 40580, 44330, 50340, 56510, 57800, 76450, 80160, 85410, 89080,
+                91800, 94380, 98550, 102510, 105850, 108440, 111730, 113190, 115820);
+        EmbeddedSubtitleTimeline multi = new EmbeddedSubtitleTimeline();
+        for (long t : ja) multi.sample(23, t, -1);
+        SubtitleTimeline.Reference before = multi.reference();
+        check(before.match(raw).exact() && before.match(raw).count == 4, "raw clock beats -79329 on split dialogue");
+        for (long t : zh) multi.sample(40, t, -1);
+        SubtitleTimeline.Reference after = multi.reference();
+        check(after != before && after.size == before.size && after.match(raw).exact()
+                && after.match(raw).count == 7 && before.match(raw).count == 4,
+                "later language beats the first eight without splicing tracks or changing old snapshots");
+        EmbeddedSubtitleTimeline reverse = new EmbeddedSubtitleTimeline();
+        for (long t : zh) reverse.sample(40, t, -1);
+        for (long t : ja) reverse.sample(23, t, -1);
+        check(reverse.reference().match(raw).count == 7, "extraction order cannot determine the winning language");
+        check(after.match(raw.subList(13, raw.size())).count == 0, "recap removed, not enough evidence to align");
+        List<SubtitleTimeline.Point> lagged = starts(14913, 15997, 17665, 30678, 33097, 34806, 37894);
+        check(after.match(lagged).shift == -2400 && after.match(raw).compare(after.match(lagged)) < 0,
+                "real constant delay with no duration samples and zero-shift ranking");
+        for (long gap : new long[]{51000, 70100, 79329, 82400}) {
+            List<SubtitleTimeline.Point> differentCut = new java.util.ArrayList<>();
+            for (long t : zh) SubtitleTimeline.add(differentCut, t + gap, -1);
+            check(after.match(differentCut).count == 0, "opening alone cannot justify a long correction");
+        }
+        check(after.match(starts(14913, 15997, 17665, 30678, 33097)).count == 0,
+                "five of seven without corroboration do not justify a shift");
+        org.json.JSONObject saved = SubtitleMemory.choice(SubtitleMemory.ONLINE, "episode");
+        SubtitleMemory.put(saved, "file", "original");
+        SubtitleMemory.put(saved, "alignedMs", "-79329");
+        SubtitleMemory.put(saved, "anchors", "5");
+        SubtitleMemory.put(saved, "durationMs", "3108313");
+        check(SubtitleMemory.clearLegacyAlignment(saved) && !saved.has("alignedMs") && !saved.has("anchors")
+                && !saved.has("durationMs") && saved.optString("file").equals("original")
+                && !SubtitleMemory.clearLegacyAlignment(saved), "keep cached selection, discard legacy estimate once");
+        System.out.println("PASS Sony S3E2 zero offset, -79329 false match, multiple languages and stale choices");
     }
 
     private static void checkBilingualRendering() {

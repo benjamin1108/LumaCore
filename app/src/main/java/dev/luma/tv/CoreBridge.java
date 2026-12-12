@@ -217,9 +217,9 @@ public final class CoreBridge {
             return delegate == null ? Collections.emptyList() : delegate.cuesAt(positionMs, offsetMs);
         }
 
-        SubtitleTimeline.Match compareTiming(List<SubtitleTimeline.Point> anchors) {
-            if (delegate == null || anchors.size() < 3) return SubtitleTimeline.Match.NONE;
-            return SubtitleTimeline.match(anchors, delegate.timeline());
+        SubtitleTimeline.Match compareTiming(SubtitleTimeline.Reference reference) {
+            if (delegate == null || reference.size < 3) return SubtitleTimeline.Match.NONE;
+            return reference.match(delegate.timeline());
         }
 
         public long nearestCueStartMs(long positionMs) {

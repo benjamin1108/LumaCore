@@ -96,7 +96,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         JSONObject onlineChoice;
         boolean failedAutoLoad;
         SubtitleTimeline.Match timing = SubtitleTimeline.Match.NONE;
-        int checkedAnchors;
+        SubtitleTimeline.Reference checkedReference;
         Long manualOffset;
 
         ExternalSubOption(String label, String tag, String localOrHttpUri, String cloudFileId, String cloudSpace,
@@ -1874,8 +1874,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         OnlineSubtitleRanking.Current current = () -> gen == mediaSessionGen.get() && attempt == autoSubtitleAttempt;
         if (!current.check() || candidates.isEmpty()) return;
         boolean restore = !wanted.isEmpty() && wanted.equals(candidates.get(0).stableId());
-        List<SubtitleTimeline.Point> reference = timeline.anchors();
-        boolean compare = !restore && candidates.size() > 1 && reference.size() >= 3;
+        SubtitleTimeline.Reference reference = timeline.reference();
+        boolean compare = !restore && candidates.size() > 1 && reference.size >= 3;
         List<SubtitleSearch.Hit> order = compare
                 ? new OnlineSubtitleRanking(candidates, reference, current).hits : candidates;
         for (int i = 0; i < Math.min(3, order.size()) && current.check(); i++) {
@@ -1895,7 +1895,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 if (persist || wanted.equals(hit.stableId())) rememberSubtitle(opt.onlineChoice);
                 // Video often starts before the first dialogue has even been demuxed.
                 // Revisit a provisional automatic pick once, never a user's selection.
-                if (!restore && provisional == null && candidates.size() > 1 && reference.size() < 4) {
+                if (!restore && provisional == null && candidates.size() > 1 && reference.size < 6) {
                     compareWhenBuffered = () -> LumaApp.runIo(() ->
                             chooseOnline(candidates, query, manual, wanted, persist, timeline, gen, attempt, opt));
                 }
@@ -1908,30 +1908,28 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         if (activeSidecarDeck == null || activeExternalSubIdx < 0 || activeExternalSubIdx >= externalSubs.size()) return;
         ExternalSubOption opt = externalSubs.get(activeExternalSubIdx);
         if (opt.onlineChoice == null || opt.manualOffset != null) return;
-        List<SubtitleTimeline.Point> reference = embeddedTimeline.anchors();
-        if (reference.size() < 3) return;
-        if (opt.checkedAnchors < reference.size()) {
+        SubtitleTimeline.Reference reference = embeddedTimeline.reference();
+        if (reference.size < 3) return;
+        if (opt.checkedReference != reference) {
+            SubtitleTimeline.Match previous = opt.timing;
             alignOnline(opt, reference);
-            if (rememberedSubtitle == opt.onlineChoice) rememberSubtitle(opt.onlineChoice);
-            if (drawerVisible && activeDrawerTab == DRAWER_SUBTITLE && subtitlePage == SubtitlePage.TRACKS)
+            if ((previous.shift != opt.timing.shift || previous.count != opt.timing.count)
+                    && drawerVisible && activeDrawerTab == DRAWER_SUBTITLE && subtitlePage == SubtitlePage.TRACKS)
                 renderDrawerBody(false);
         }
-        if (reference.size() >= 4 && compareWhenBuffered != null) {
+        if (reference.size >= 6 && compareWhenBuffered != null) {
             Runnable compare = compareWhenBuffered;
             compareWhenBuffered = null;
             if (!opt.timing.exact()) compare.run();
         }
     }
 
-    private void alignOnline(ExternalSubOption opt, List<SubtitleTimeline.Point> reference) {
-        opt.checkedAnchors = reference.size();
-        SubtitleTimeline.Match match = opt.loadedDeck.compareTiming(reference);
-        if (match.count == 0) return;
-        opt.timing = match;
-        subtitleOffsetMs = match.shift;
-        SubtitleMemory.put(opt.onlineChoice, "alignedMs", Long.toString(match.shift));
-        SubtitleMemory.put(opt.onlineChoice, "anchors", Integer.toString(match.count));
-        SubtitleMemory.put(opt.onlineChoice, "durationMs", Long.toString(player.getDuration()));
+    private void alignOnline(ExternalSubOption opt, SubtitleTimeline.Reference reference) {
+        if (opt.manualOffset != null) return;
+        opt.checkedReference = reference;
+        // New evidence can invalidate an early guess. NONE restores the original clock.
+        opt.timing = opt.loadedDeck.compareTiming(reference);
+        subtitleOffsetMs = opt.timing.shift;
     }
 
     private ExternalSubOption loadOnlineOption(SubtitleSearch.Hit hit, String query, boolean manual, String detail) throws IOException {
@@ -2013,18 +2011,9 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         subtitleOffsetMs = opt.manualOffset == null ? 0L : opt.manualOffset;
         if (opt.onlineChoice != null) {
             downloadedSubs.put(opt.onlineChoice.optString("ref"), opt);
-            if (opt.manualOffset == null && player != null) {
-                int count = opt.onlineChoice.optInt("anchors");
-                long shift = opt.onlineChoice.optLong("alignedMs");
-                long duration = opt.onlineChoice.optLong("durationMs");
-                if (count >= 3 && count <= SubtitleTimeline.ANCHORS && Math.abs(shift) <= 120000
-                        && duration > 0 && Math.abs(duration - player.getDuration()) < 1000
-                        && !collectEmbeddedTracks(C.TRACK_TYPE_TEXT).isEmpty()) {
-                    opt.timing = new SubtitleTimeline.Match(count, shift, 0);
-                    subtitleOffsetMs = shift;
-                }
-                alignOnline(opt, embeddedTimeline.anchors());
-            }
+            if (SubtitleMemory.clearLegacyAlignment(opt.onlineChoice) && quietAuto && rememberedSubtitle == opt.onlineChoice)
+                rememberSubtitle(opt.onlineChoice);
+            alignOnline(opt, embeddedTimeline.reference());
         }
         subtitlesDisabled = false;
         if (!quietAuto) rememberSubtitle(sidecarChoice(opt));
@@ -2177,7 +2166,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         LumaApp.runIo(() -> {
             try {
                 List<SubtitleSearch.Hit> hits = SubtitleSearch.search(query, gcid, duration);
-                OnlineSubtitleRanking ranked = new OnlineSubtitleRanking(hits, timeline.anchors(), () -> request == subtitleRequest);
+                OnlineSubtitleRanking ranked = new OnlineSubtitleRanking(hits, timeline.reference(), () -> request == subtitleRequest);
                 LumaApp.runMain(() -> {
                     if (!subtitleRequestIsCurrent(request)) return;
                     subtitleRanking = ranked;
@@ -2292,7 +2281,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 }
                 return current;
             case SEARCHING:
-                addDrawerInfoNote(embeddedTimeline.anchors().size() >= 3 ? "正在搜索并比对原片时间轴…" : "正在搜索字幕…");
+                addDrawerInfoNote(embeddedTimeline.reference().size >= 3 ? "正在搜索并比对原片时间轴…" : "正在搜索字幕…");
                 return addSubtitleAction("取消搜索", "", this::returnFromSubtitlePage);
             case SEARCH_ERROR:
                 addDrawerInfoNote("搜索失败：" + subtitleError);
