@@ -44,6 +44,7 @@ final class PosterWall {
     final Activity activity;
     final LumaTheme theme;
     final PosterWallArtwork art;
+    final PosterBackdrop backdrop;
     final FrameLayout root;
     final Runnable openSources, openSettings, connectDrive;
     private final ExecutorService catalog = Executors.newSingleThreadExecutor();
@@ -98,6 +99,7 @@ final class PosterWall {
         this.connectDrive = connectDrive;
         theme = LumaTheme.resolve(activity);
         art = PosterWallArtwork.get(activity);
+        backdrop = new PosterBackdrop(activity);
         art.warmHome(COVER_EDGE);
         root = new FrameLayout(activity);
         root.addView(text("正在打开影库…", 30, theme.textSecondary), center(WRAP, WRAP));
@@ -573,6 +575,7 @@ final class PosterWall {
 
     private void showSync() {
         statusOpen = true;
+        backdrop.setVisibility(View.GONE);
         root.removeCallbacks(updateFocusedHero);
         root.removeAllViews();
         releaseGalleryViews();
@@ -650,15 +653,7 @@ final class PosterWall {
         hero.removeAllViews();
         if (entry == null) {
             boolean empty = titles.isEmpty();
-            if (empty) {
-                ImageView theatre = image(ImageView.ScaleType.CENTER_CROP);
-                theatre.setImageResource(R.drawable.poster_screening_room);
-                hero.addView(theatre, new FrameLayout.LayoutParams(FULL, FULL));
-                View shade = new View(activity);
-                shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                        new int[]{0xE307080B, 0xB307080B, 0x2807080B, 0x0007080B}));
-                hero.addView(shade, new FrameLayout.LayoutParams(FULL, FULL));
-            } else background(hero, "Luma", "", "", null, null);
+            backdrop.showEmpty(empty);
             LinearLayout copy = column();
             copy.setGravity(empty ? Gravity.BOTTOM : Gravity.CENTER_VERTICAL);
             copy.setPadding(px(58), px(38), px(48), empty ? px(76) : px(38));
@@ -687,23 +682,14 @@ final class PosterWall {
         PosterWallTitle title = entry.title;
         PosterLibrary.Item version = preferredFormat(title);
         if (version == null) version = title.preferred;
-        // Keep the focal area of a 16:9 still on the right instead of cropping it to a narrow strip.
-        int ink = theme.isAurora() ? 0xFF101420 : 0xFF101216;
-        hero.setBackgroundColor(ink);
-        FrameLayout stage = new FrameLayout(activity);
-        hero.addView(stage, new FrameLayout.LayoutParams(px(856), FULL, Gravity.END));
-        background(stage, entry.name(), title.value("backdrop"), "", version, title.progress.get(version.key));
-        View fade = new View(activity);
-        fade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{ink, ink & 0xE6FFFFFF, ink & 0x42FFFFFF, ink & 0x00FFFFFF}));
-        stage.addView(fade, new FrameLayout.LayoutParams(FULL, FULL));
+        backdrop.show(title, version, false);
         String logoUrl = entry.collection ? "" : title.value("logo");
         if (!logoUrl.isEmpty()) {
             ImageView logo = image(ImageView.ScaleType.FIT_END);
             FrameLayout.LayoutParams logoBox = new FrameLayout.LayoutParams(px(242), px(78), Gravity.END | Gravity.BOTTOM);
             logoBox.rightMargin = px(30);
             logoBox.bottomMargin = px(20);
-            stage.addView(logo, logoBox);
+            hero.addView(logo, logoBox);
             art.load(logo, logoUrl, 540, null);
         }
         LinearLayout copy = column();
@@ -727,31 +713,6 @@ final class PosterWall {
             copy.addView(blurb);
         }
         hero.addView(copy, new FrameLayout.LayoutParams(px(1080), FULL));
-    }
-
-    void background(FrameLayout frame, String seed, String url, String original,
-                    PosterLibrary.Item file, JSONObject watched) {
-        CinemaArtworkView fallback = new CinemaArtworkView(activity, theme);
-        fallback.configure(seed, theme, false, true, theme.cardRadiusPx);
-        frame.addView(fallback, new FrameLayout.LayoutParams(FULL, FULL));
-        if (file != null && url.isEmpty()) {
-            ImageView preview = image(ImageView.ScaleType.CENTER_CROP);
-            frame.addView(preview, new FrameLayout.LayoutParams(FULL, FULL));
-            PosterPreview.load(activity, file, watched, preview, 1280);
-        }
-        ImageView backdrop = image(ImageView.ScaleType.CENTER_CROP);
-        frame.addView(backdrop, new FrameLayout.LayoutParams(FULL, FULL));
-        int width = activity.getResources().getDisplayMetrics().widthPixels;
-        if (width >= 1920 && !original.isEmpty() && !original.equals(url)) {
-            ImageView fullSize = image(ImageView.ScaleType.CENTER_CROP);
-            frame.addView(fullSize, new FrameLayout.LayoutParams(FULL, FULL));
-            art.load(backdrop, url, 1680, null);
-            art.load(fullSize, original, Math.min(3840, width), null);
-        } else art.load(backdrop, url, frame == root ? 1680 : 1024, null);
-        View shade = new View(activity);
-        shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{0xF20A0C10, 0xDA0A0C10, 0x620A0C10, 0x160A0C10}));
-        frame.addView(shade, new FrameLayout.LayoutParams(FULL, FULL));
     }
 
     void titleArt(LinearLayout copy, String title, String url, int size, int height) {

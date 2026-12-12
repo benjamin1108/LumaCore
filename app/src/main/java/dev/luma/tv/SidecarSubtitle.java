@@ -128,6 +128,8 @@ final class SidecarSubtitle {
             if (list.isEmpty()) list = parseSrtOrVtt(text);
         } else {
             list = parseSrtOrVtt(text);
+            // Sorting would erase the clock restart between two concatenated translations.
+            list = BilingualSrt.synchronize(list);
         }
         Collections.sort(list);
         // Stereo tracks may position the same dialogue once per eye. Keep one readable

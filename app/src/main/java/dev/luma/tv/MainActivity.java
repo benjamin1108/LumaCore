@@ -61,6 +61,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
     private TextView tvClock;
     private TextView tvNetStatus;
     private FrameLayout contentHost;
+    private FrameLayout wallBackdropHost;
     private PosterWall posterWall;
     private int wallAccounts;
     private boolean wallNeedsRefresh;
@@ -163,6 +164,11 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
         backdrop = new AuroraBackdropView(this, theme);
         root.addView(backdrop, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Only controls belong in the TV safe area. Artwork extends behind the navigation.
+        wallBackdropHost = new FrameLayout(this);
+        root.addView(wallBackdropHost, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         int padX = LumaTheme.px(this, 96);
@@ -395,6 +401,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
     private void renderActiveTab(boolean requestInitialFocus, Object previousFocusTag) {
         if (contentHost == null) return;
         if (wallAccounts != CloudLogin.accountRevision()) closePosterWall();
+        wallBackdropHost.setVisibility(activeTab == TAB_HOME ? View.VISIBLE : View.GONE);
         // Keep the measured rows and their decoded images attached between tabs.
         // A new login or logout must never reveal the previous account's wall.
         if (posterWall != null && activeTab != TAB_HOME) {
@@ -420,6 +427,8 @@ public final class MainActivity extends Activity implements CastSession.Listener
                 if (posterWall == null) {
                     wallAccounts = CloudLogin.accountRevision();
                     posterWall = new PosterWall(this, this::openPosterSources, this::openPosterSettings, this::connectPosterDrive);
+                    wallBackdropHost.addView(posterWall.backdrop, new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                     contentHost.addView(posterWall.view(), new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                 } else {
@@ -443,6 +452,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
     private void closePosterWall() {
         if (posterWall != null) posterWall.close();
+        if (wallBackdropHost != null) wallBackdropHost.removeAllViews();
         posterWall = null;
     }
 

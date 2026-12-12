@@ -22,7 +22,7 @@ import java.util.regex.Pattern;
 
 @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 final class BilingualSubtitles {
-    private enum Script { HAN, LATIN, OTHER }
+    enum Script { HAN, LATIN, OTHER }
     private static final Pattern SEPARATOR = Pattern.compile("[ \\t　]+[/／][ \\t　]+|[ \\t　]*[|｜][ \\t　]*");
     final int primaryColor;
     final int englishColor;
@@ -128,6 +128,10 @@ final class BilingualSubtitles {
             }
             end = start - 1;
         }
+    }
+
+    static Script script(CharSequence line) {
+        return script(line.toString(), 0, line.length(), true);
     }
 
     private static Script script(String text, int start, int end, boolean requireMajority) {

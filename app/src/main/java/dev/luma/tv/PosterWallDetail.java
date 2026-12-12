@@ -34,8 +34,7 @@ final class PosterWallDetail {
     }
 
     void show() {
-        wall.background(wall.root, title.name(), title.value("backdrop"), title.value("backdropOriginal"),
-                file, title.progress.get(file.key));
+        wall.backdrop.show(title, file, true);
         LinearLayout content = wall.column();
         // Keep the heading anchored when a version has fewer badges or no synopsis.
         content.setGravity(Gravity.TOP | Gravity.START);
@@ -121,6 +120,7 @@ final class PosterWallDetail {
     }
 
     void facts() {
+        wall.backdrop.setVisibility(android.view.View.GONE);
         LinearLayout panel = wall.column();
         panel.setPadding(wall.px(34), wall.px(12), wall.px(34), wall.px(12));
         panel.setBackgroundColor(theme.bgSecondary);

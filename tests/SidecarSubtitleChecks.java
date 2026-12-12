@@ -19,6 +19,7 @@ import java.util.List;
 final class SidecarSubtitleChecks {
     static void run() {
         checkTimelines();
+        checkConcatenatedTranslations();
         checkLayout();
         String fixture = "1\n00:00:01,000 --> 00:00:02,000\n{\\pos(98,255)}第一行\n\n"
                 + "2\n00:00:01,000 --> 00:00:02,000\nSecond line\n\n"
@@ -36,6 +37,69 @@ final class SidecarSubtitleChecks {
         }
         System.out.println("PASS stereo subtitle duplicate removal and bilingual dialogue");
         checkBilingualRendering();
+    }
+
+    private static void checkConcatenatedTranslations() {
+        // The first four English timings (including a two-to-one translation)
+        // reproduce the clock split in a real bilingual Blu-ray subtitle.
+        String english = "1\n00:00:42,700 --> 00:00:44,500\nFirst\n\n"
+                + "2\n00:00:44,500 --> 00:00:46,400\nSecond\n\n"
+                + "3\n00:00:46,400 --> 00:00:48,170\nThird\n\n"
+                + "4\n00:01:06,290 --> 00:01:09,660\nFourth\n\n";
+        String chinese = "1\n00:00:40,700 --> 00:00:44,400\n第一、二句\n\n"
+                + "2\n00:00:44,400 --> 00:00:46,170\n第三句\n\n"
+                + "3\n00:01:04,290 --> 00:01:07,660\n第四句\n\n";
+        SidecarSubtitle tooShort = SidecarSubtitle.parse(english + chinese);
+        check(tooShort.cuesAt(65000).size() == 1 && tooShort.cuesAt(69000).size() == 1,
+                "no repair based on an isolated opening");
+        english += block("Dialogue ", 2000, false, false);
+        chinese += block("对白 ", 0, false, false);
+        for (String raw : new String[]{english + chinese, chinese + english}) {
+            SidecarSubtitle sub = SidecarSubtitle.parse(raw);
+            check(sub.cuesAt(64289).isEmpty() && sub.cuesAt(64290).size() == 2
+                    && sub.cuesAt(67659).size() == 2 && sub.cuesAt(67660).isEmpty()
+                    && sub.cuesAt(69000).isEmpty(), "single shared interval with no trailing English");
+            check("第四句\nFourth".contentEquals(BilingualSubtitles.joined(sub.cuesAt(65000))),
+                    "Chinese over English independent of file order");
+            check(sub.cuesAt(64300, 100).isEmpty() && sub.cuesAt(64400, 100).size() == 2,
+                    "manual offset moves both lines");
+            check(sub.cuesAt(41000).size() == 2 && sub.cuesAt(43100).size() == 2,
+                    "keep both shorter lines when a translation spans two cues");
+            EmbeddedSubtitleTimeline embedded = new EmbeddedSubtitleTimeline();
+            embedded.sample(3, 1000, 4074);
+            embedded.sample(3, 40700, 42500);
+            embedded.sample(3, 42500, 44400);
+            embedded.sample(3, 44400, 46170);
+            embedded.sample(3, 64290, 67660);
+            check(embedded.reference().match(sub.timeline()).exact(), "no second automatic shift");
+        }
+        String primary = block("中文 ", 0, false, false);
+        check(SidecarSubtitle.parse(primary + block("Late ", -1250, false, false)).cuesAt(100100).size() == 2,
+                "opposite displacement");
+        for (String other : new String[]{block("中文 ", 2000, false, false),
+                block("Cut ", 2000, true, false), block("Far ", 79000, false, false)}) {
+            check(SidecarSubtitle.parse(primary + other).cuesAt(100100).size() == 1,
+                    "ignore same language, changing offsets and large gaps");
+        }
+        check(SidecarSubtitle.parse(block("中文 ", 0, false, true)
+                + block("Repeat ", 2000, false, true)).cuesAt(100100).size() == 1,
+                "ambiguous repetitive timestamps");
+        System.out.println("PASS bilingual SRT split clocks, combined cues, manual offset and ambiguity");
+    }
+
+    private static String block(String line, int delta, boolean differentCut, boolean repeated) {
+        StringBuilder block = new StringBuilder();
+        for (int i = 0; i < 36; i++) {
+            int start = 100000 + 5000 * i + delta + (differentCut && i >= 24 ? 500 : 0);
+            int end = start + 990 + (repeated ? 0 : i * 14);
+            block.append(i + 5).append('\n').append(stamp(start)).append(" --> ")
+                    .append(stamp(end)).append('\n').append(line).append(i).append("\n\n");
+        }
+        return block.toString();
+    }
+
+    private static String stamp(int ms) {
+        return String.format(java.util.Locale.ROOT, "00:%02d:%02d,%03d", ms / 60000, ms / 1000 % 60, ms % 1000);
     }
 
     private static void checkLayout() {
