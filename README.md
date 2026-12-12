@@ -8,7 +8,7 @@ iPadOS 和 tvOS 的原生预览版位于 `apple/`，共用影片归并、目录�
 
 ## Android TV 验收
 
-[待测试与待验证问题](docs/android-tv-verification.md)记录了 SHIELD 上的播放故障、尚未确认的原因，以及网盘重登录、本机小文件过滤和旧片库升级的复测步骤。
+[真机验收记录与待验证问题](docs/android-tv-verification.md)包含 SHIELD 上的影库性能、遥控器翻页、网盘重登录、本机小文件过滤和旧片库升级的结果与复测步骤。
 
 ## 海报墙
 
