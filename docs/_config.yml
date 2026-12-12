@@ -1,0 +1,3 @@
+# Keep device test notes in the repository, outside the product site.
+exclude:
+  - android-tv-verification.md
