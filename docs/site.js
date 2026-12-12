@@ -35,6 +35,11 @@ function showChapter(index) {
     tab.setAttribute('aria-selected', index === i ? 'true' : 'false')
     panels[i].hidden = index !== i
   })
+  // The browser can follow the fragment again after the initial render.
+  // Align the whole chapter, including its heading and controls.
+  const panel = panels[index]
+  const offset = panel.getBoundingClientRect().top - tour.getBoundingClientRect().top
+  panel.style.scrollMarginTop = (offset + parseFloat(getComputedStyle(tour).scrollMarginTop)) + 'px'
 }
 
 function syncLocation() {
