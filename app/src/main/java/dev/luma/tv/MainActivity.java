@@ -62,6 +62,8 @@ public final class MainActivity extends Activity implements CastSession.Listener
     private TextView tvNetStatus;
     private FrameLayout contentHost;
     private PosterWall posterWall;
+    private int wallAccounts;
+    private boolean wallNeedsRefresh;
     private final TvFocusFrame[] navTabs = new TvFocusFrame[4];
     private TvFocusFrame btnQuickTheme;
     private boolean foreground = false;
@@ -96,7 +98,8 @@ public final class MainActivity extends Activity implements CastSession.Listener
         PosterProviderImport.atLaunch(this, () -> {
             if (isFinishing() || isDestroyed()) return;
             if (!foreground) skipFirstResumeRender = false;
-            else if (posterWall != null) posterWall.refresh();
+            else if (posterWall != null && activeTab == TAB_HOME) posterWall.refresh();
+            else wallNeedsRefresh = true;
         });
     }
 
@@ -326,7 +329,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
     private void switchTab(int nextTab, boolean focusBody) {
         if (activeTab == nextTab && contentHost.getChildCount() > 0) {
-            if (focusBody && posterWall != null) posterWall.focusContent();
+            if (focusBody && activeTab == TAB_HOME && posterWall != null) posterWall.focusContent();
             return;
         }
         TvNotice.dismiss(this);
@@ -377,10 +380,12 @@ public final class MainActivity extends Activity implements CastSession.Listener
     }
 
     private void refreshActiveTab() {
+        if (wallAccounts != CloudLogin.accountRevision()) closePosterWall();
         if (activeTab == TAB_HOME && posterWall != null) {
             posterWall.refresh();
             return;
         }
+        wallNeedsRefresh = true;
         View focused = contentHost.findFocus();
         // A dialog selection, preference change or child activity may refresh the rows in place.
         // Keep the remote on the same action even if playback has reordered the history strip.
@@ -389,8 +394,16 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
     private void renderActiveTab(boolean requestInitialFocus, Object previousFocusTag) {
         if (contentHost == null) return;
-        closePosterWall();
-        contentHost.removeAllViews();
+        if (wallAccounts != CloudLogin.accountRevision()) closePosterWall();
+        // Keep the measured rows and their decoded images attached between tabs.
+        // A new login or logout must never reveal the previous account's wall.
+        if (posterWall != null && activeTab != TAB_HOME) {
+            posterWall.pause();
+            posterWall.view().setVisibility(View.GONE);
+        }
+        for (int i = contentHost.getChildCount() - 1; i >= 0; i--) {
+            if (posterWall == null || contentHost.getChildAt(i) != posterWall.view()) contentHost.removeViewAt(i);
+        }
         View initialFocus = null;
         switch (activeTab) {
             case TAB_LIBRARY:
@@ -404,9 +417,17 @@ public final class MainActivity extends Activity implements CastSession.Listener
                 break;
             case TAB_HOME:
             default:
-                posterWall = new PosterWall(this, this::openPosterSources, this::openPosterSettings, this::connectPosterDrive);
-                contentHost.addView(posterWall.view(), new FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                if (posterWall == null) {
+                    wallAccounts = CloudLogin.accountRevision();
+                    posterWall = new PosterWall(this, this::openPosterSources, this::openPosterSettings, this::connectPosterDrive);
+                    contentHost.addView(posterWall.view(), new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                } else {
+                    posterWall.view().setVisibility(View.VISIBLE);
+                    if (wallNeedsRefresh) posterWall.refresh();
+                    else posterWall.resumeTab();
+                }
+                wallNeedsRefresh = false;
                 if (requestInitialFocus) posterWall.focusContent();
                 break;
         }
@@ -1303,7 +1324,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
             }
             return true;
         }
-        if (keyCode == KeyEvent.KEYCODE_BACK && posterWall != null && posterWall.onBack()) return true;
+        if (keyCode == KeyEvent.KEYCODE_BACK && activeTab == TAB_HOME && posterWall != null && posterWall.onBack()) return true;
         if (keyCode == KeyEvent.KEYCODE_BACK && activeTab != TAB_HOME) {
             switchTab(TAB_HOME, true);
             return true;

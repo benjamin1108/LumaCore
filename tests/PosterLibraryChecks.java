@@ -37,12 +37,30 @@ public final class PosterLibraryChecks {
     static void run(String cachePath) throws Exception {
         File dir = new File(cachePath, "poster-library");
         check(dir.mkdirs(), "isolated SQLite directory");
+        String movie = "沙丘.Dune.2021.2160p.DV.Atmos.mkv";
+        PosterLibraryPath films = new PosterLibraryPath("/Movies");
+        PosterNameIndex cold = new PosterNameIndex(dir);
+        MediaTitleParser.Info original = cold.accepted(movie, films, false);
+        cold.save();
+        PosterNameIndex warm = new PosterNameIndex(dir);
+        MediaTitleParser.Info restored = warm.accepted(movie, films, false);
+        check(restored.specs.equals(original.specs) && restored.year.equals(original.year)
+                && restored.cleanTitle.equals(original.cleanTitle) && restored.releaseSuffix.equals(original.releaseSuffix)
+                && restored.subtitleQuery.equals(original.subtitleQuery), "parsed video survives a cold reopen");
+        check(warm.accepted(movie, new PosterLibraryPath("/Movies/Trailers"), false) == null
+                && warm.accepted("sample.mkv", films, false) == null, "names cannot bypass live directory or extras filters");
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(new File(dir, "wall-names"))) {
+            out.write(1);
+        }
+        check(new PosterNameIndex(dir).accepted(movie, films, false).specs.equals(original.specs),
+                "truncated index falls back to filename parsing");
         Context context = new ContextWrapper(null) {
             @Override public SharedPreferences getSharedPreferences(String name, int mode) {
                 return (SharedPreferences) java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
                         new Class[]{SharedPreferences.class}, (proxy, method, args) -> args.length == 2 ? args[1] : null);
             }
             @Override public Context getApplicationContext() { return this; }
+            @Override public File getCacheDir() { return dir; }
             @Override public File getDatabasePath(String name) { return new File(dir, name); }
             @Override public SQLiteDatabase openOrCreateDatabase(String name, int mode,
                     SQLiteDatabase.CursorFactory factory, DatabaseErrorHandler errors) {

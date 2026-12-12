@@ -496,6 +496,12 @@ public final class PosterMetadataChecks {
         check(ordinary.get() == 1 && fingerprints.get() == 1 && repo.cached(first).getInt("tmdbId") == 70,
                 "legacy miss bypasses redundant primary search and warms offline lookup");
         int reads = searches.get();
+        java.util.List<PosterWallTitle> batch = new java.util.ArrayList<>(Collections.nCopies(201, first));
+        batch.add(other);
+        batch.add(local);
+        check(repo.cachedForWall(batch).contains(first.key) && first.meta.getInt("tmdbId") == 70
+                && other.meta == null && local.meta == null && searches.get() == reads,
+                "batched wall cache preserves scoped matches across pages without network");
         check(repo.lookup(first).getInt("tmdbId") == 70 && fingerprints.get() == 1 && searches.get() == reads,
                 "warm fingerprint and detail avoid all retries");
         check(repo.cached(other) == null && repo.cached(local) == null && repo.lookup(other).getInt("tmdbId") == 80,
@@ -549,6 +555,8 @@ public final class PosterMetadataChecks {
         subtitleOffline.set(false);
         check(repo.refresh(broken).getInt("tmdbId") == 70, "manual retry bypasses per-file network backoff");
         JSONObject pinned = repo.matchById(broken, 80);
+        check(repo.cachedForWall(Arrays.asList(first, broken)).contains(broken.key)
+                && broken.meta.getInt("tmdbId") == 80, "batched wall read prefers manual match over scoped metadata");
         attempts = fingerprints.get();
         check(!pinned.has("matchSource") && repo.refresh(broken).getInt("tmdbId") == 80 && fingerprints.get() == attempts,
                 "manual ID always wins, including forced refresh");

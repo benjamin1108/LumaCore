@@ -8,14 +8,12 @@ import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import androidx.recyclerview.widget.DiffUtil;
-import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
 import dev.luma.tv.ui.CinemaArtworkView;
 import dev.luma.tv.ui.LumaTheme;
@@ -41,6 +39,7 @@ import org.json.JSONObject;
 final class PosterWall {
     static final int FULL = ViewGroup.LayoutParams.MATCH_PARENT, WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     private static final String[] FILTERS = {"最近添加", "电影", "剧集", "合集"};
+    private static final int COVER_EDGE = 360;
     private static final List<String> FORMATS = Arrays.asList("所有格式", "4K", "Dolby Vision", "HDR", "Atmos", "REMUX");
     final Activity activity;
     final LumaTheme theme;
@@ -70,8 +69,8 @@ final class PosterWall {
     private PosterWallTitle detail;
     private String chosenFile = "";
     private boolean factsOpen, statusOpen, focusWhenReady, loading = true, publishScheduled;
-    private RecyclerView grid;
-    private GridLayoutManager gridLayout;
+    private PosterGrid grid;
+    private int activeSlot;
     private GridAdapter adapter;
     private FrameLayout hero;
     private TextView count, noResults, emptyStatus, statusText;
@@ -81,11 +80,15 @@ final class PosterWall {
     private long nextId;
     private long loadedRevision = -1;
     private boolean reading, fullReadPending, observing;
+    private boolean pendingPublication, pendingFull;
     private final Runnable syncListener = this::syncChanged;
     private final Set<String> changedQueries = new HashSet<>();
     private final Runnable publishMatches = () -> publishLibrary(false);
     private final Runnable updateFocusedHero = () -> {
-        if (!closed && !statusOpen && detail == null && hero != null) renderHero(active());
+        if (!closed && observing && !statusOpen && detail == null && hero != null) {
+            renderHero(active());
+            prepareNextRow();
+        }
     };
 
     PosterWall(Activity activity, Runnable openSources, Runnable openMetadataSettings, Runnable connectDrive) {
@@ -95,6 +98,7 @@ final class PosterWall {
         this.connectDrive = connectDrive;
         theme = LumaTheme.resolve(activity);
         art = PosterWallArtwork.get(activity);
+        art.warmHome(COVER_EDGE);
         root = new FrameLayout(activity);
         root.addView(text("正在打开影库…", 30, theme.textSecondary), center(WRAP, WRAP));
         refresh();
@@ -104,6 +108,8 @@ final class PosterWall {
 
     void pause() {
         observing = false;
+        playTicket++;
+        resolvingPlay = false;
         PosterAutoSync.removeListener(syncListener);
         root.removeCallbacks(publishMatches);
         publishScheduled = false;
@@ -122,13 +128,22 @@ final class PosterWall {
 
     void refresh() {
         if (closed) return;
+        PosterAutoSync.sync(activity, false);
+        fullReadPending = true;
+        resumeTab();
+    }
+
+    void resumeTab() {
+        if (closed) return;
         if (!observing) {
             observing = true;
             PosterAutoSync.addListener(syncListener);
+            scrapingPaused = false;
         }
-        PosterAutoSync.sync(activity, false);
-        fullReadPending = true;
-        readLibrary();
+        if (pendingPublication || !changedQueries.isEmpty()) publishLibrary(false);
+        updateSyncStatus();
+        if (fullReadPending || loadedRevision != PosterAutoSync.revision()) readLibrary();
+        else scrapeNext();
     }
 
     private void syncChanged() {
@@ -150,29 +165,8 @@ final class PosterWall {
         catalog.execute(() -> {
             try {
                 List<PosterWallTitle> list = PosterWallTitle.group(PosterLibrary.videos(activity), new WatchHistory(activity).all());
-                PosterMetadata available = existing;
-                boolean configured = previousCredentials;
-                try {
-                    if (full) {
-                        PosterMetadata.Config config = PosterMetadata.Config.load(activity);
-                        available = new PosterMetadata(activity, config);
-                        configured = !config.tmdbToken.isEmpty();
-                    }
-                    for (PosterWallTitle title : list) {
-                        if (Thread.currentThread().isInterrupted()) return;
-                        PosterWallTitle old = previous.get(title.key);
-                        if (available != null && (full || old == null || !sameFiles(old, title))) {
-                            title.meta = available.cached(title);
-                        }
-                    }
-                } catch (Exception e) {
-                    // A damaged provider setting or cache must not hide playable files.
-                    available = null;
-                    configured = false;
-                }
-                PosterMetadata service = available;
-                boolean credentials = configured;
                 Map<String, PosterWallTitle> fresh = new LinkedHashMap<>();
+                List<PosterWallTitle> updates = new ArrayList<>();
                 Set<String> modified = new HashSet<>();
                 for (PosterWallTitle title : list) {
                     PosterWallTitle old = previous.get(title.key);
@@ -181,8 +175,30 @@ final class PosterWall {
                     } else {
                         fresh.put(title.key, title);
                         modified.add(title.key);
+                        updates.add(title);
                     }
                 }
+                if (!full && modified.isEmpty() && fresh.size() == previous.size()) {
+                    activity.runOnUiThread(() -> { if (!closed) finishRead(readRevision); });
+                    return;
+                }
+                PosterMetadata available = existing;
+                boolean configured = previousCredentials;
+                Set<String> cached = new HashSet<>();
+                try {
+                    if (full) {
+                        PosterMetadata.Config config = PosterMetadata.Config.load(activity);
+                        available = new PosterMetadata(activity, config);
+                        configured = !config.tmdbToken.isEmpty();
+                    }
+                    if (available != null) cached.addAll(available.cachedForWall(updates));
+                } catch (Exception e) {
+                    // A damaged provider setting or cache must not hide playable files.
+                    available = null;
+                    configured = false;
+                }
+                PosterMetadata service = available;
+                boolean credentials = configured;
                 activity.runOnUiThread(() -> {
                     if (closed) return;
                     metadata = service;
@@ -201,8 +217,10 @@ final class PosterWall {
                     attempted.retainAll(fresh.keySet());
                     failedQueries.retainAll(fresh.keySet());
                     attempted.removeAll(modified);
+                    attempted.addAll(cached);
+                    failedQueries.removeAll(cached);
                     for (PosterWallTitle title : fresh.values()) if (!attempted.contains(title.key)) scanQueue.add(title);
-                    if (observing) publishLibrary(full);
+                    publishLibrary(full);
                     if (observing && full && service == null) TvNotice.show(activity, "元数据暂不可用，仍可播放馆藏文件");
                     scrapeNext();
                     finishRead(readRevision);
@@ -211,7 +229,7 @@ final class PosterWall {
                 activity.runOnUiThread(() -> {
                     if (closed) return;
                     if (loading) publishLibrary(true);
-                    TvNotice.show(activity, "影库读取失败，请重新打开海报墙");
+                    if (observing) TvNotice.show(activity, "影库读取失败，请重新打开海报墙");
                     finishRead(readRevision);
                 });
             }
@@ -229,7 +247,8 @@ final class PosterWall {
         for (int i = 0; i < old.files.size(); i++) {
             PosterLibrary.Item a = old.files.get(i), b = current.files.get(i);
             if (!a.key.equals(b.key) || a.size != b.size || a.addedAt != b.addedAt || !a.name.equals(b.name) || !a.folderName.equals(b.folderName)
-                    || !a.folderId.equals(b.folderId) || !a.directUri.equals(b.directUri)) return false;
+                    || !a.folderId.equals(b.folderId) || !a.folderPath.equals(b.folderPath) || !a.directUri.equals(b.directUri)
+                    || !a.disc.equals(b.disc) || !a.parsed.episodeBadge.equals(b.parsed.episodeBadge)) return false;
             JSONObject x = old.progress.get(a.key), y = current.progress.get(b.key);
             if ((x == null) != (y == null) || x != null && x.optLong("updatedAt") != y.optLong("updatedAt")) return false;
         }
@@ -239,6 +258,14 @@ final class PosterWall {
     private void publishLibrary(boolean full) {
         if (closed) return;
         root.removeCallbacks(publishMatches);
+        pendingFull |= full;
+        if (!observing || grid != null && grid.navigating()) {
+            pendingPublication = true;
+            if (observing) root.postDelayed(publishMatches, 160);
+            return;
+        }
+        full = pendingFull;
+        pendingPublication = pendingFull = false;
         Entry anchor = active();
         publishScheduled = false;
         String anchorFile = anchor == null || anchor.collection ? "" : anchor.title.preferred.key;
@@ -270,10 +297,13 @@ final class PosterWall {
             renderGallery(focus, wasEmpty && !titles.isEmpty() ? "" : tag);
         } else if (grid != null) {
             refreshEntries();
-            if (moved && gridFocused) {
+            if (gridFocused && anchor != null && (moved || indexOf(activeKey) != grid.focusedIndex())) {
                 String destination = activeKey;
+                PosterGrid targetGrid = grid;
+                int before = grid.navigation();
                 root.post(() -> {
-                    if (closed || detail != null || statusOpen) return;
+                    if (closed || detail != null || statusOpen || grid != targetGrid
+                            || before != targetGrid.navigation() || !targetGrid.hasFocus()) return;
                     activeKey = destination;
                     focusCard();
                 });
@@ -283,6 +313,8 @@ final class PosterWall {
                 renderHero(active);
         } else updateSyncStatus();
         changedQueries.clear();
+        if (grid != null && filter == 0 && source.isEmpty() && format == 0 && query.isEmpty() && collectionId == 0)
+            art.rememberHome(covers(0, PosterGrid.COLUMNS * 2));
         loading = false;
         focusWhenReady = false;
     }
@@ -303,7 +335,10 @@ final class PosterWall {
 
     void focusContent() {
         if (loading) { focusWhenReady = true; return; }
-        if (detail != null) focusAction("play");
+        if (statusOpen) {
+            View back = root.findViewWithTag("return");
+            if (back != null) back.requestFocus();
+        } else if (detail != null) focusAction(factsOpen ? "return" : "play");
         else if (!visible.isEmpty()) focusCard();
         else if (browse != null) browse.requestFocus();
     }
@@ -346,7 +381,27 @@ final class PosterWall {
             key = collection ? "collection/" + title.collectionId() : title.key;
         }
         String name() { return collection ? title.value("collection") : title.name(); }
+        String cover() {
+            String url = title.value("poster");
+            return url.isEmpty() ? title.value("textlessPoster") : url;
+        }
         String label() { return collection ? members + " 部馆藏" : PosterWallTitle.join(" · ", title.release(), title.editions(), title.sources()); }
+    }
+
+    private List<String> covers(int start, int count) {
+        List<String> urls = new ArrayList<>();
+        for (int i = start; i >= 0 && i < Math.min(visible.size(), start + count); i++)
+            urls.add(visible.get(i).cover());
+        return urls;
+    }
+
+    private void prepareNextRow() {
+        if (grid == null || !grid.hasFocus()) return;
+        int position = grid.focusedIndex();
+        if (position < 0) return;
+        int row = position / PosterGrid.COLUMNS;
+        int next = row == 0 ? 2 : row + (grid.focusedSlot() == 0 ? -1 : 1);
+        art.nextRow(covers(next * PosterGrid.COLUMNS, PosterGrid.COLUMNS), COVER_EDGE);
     }
 
     private void buildVisible() {
@@ -409,7 +464,7 @@ final class PosterWall {
         LinearLayout page = column();
         root.addView(page, new FrameLayout.LayoutParams(FULL, FULL));
         hero = new FrameLayout(activity);
-        page.addView(hero, new LinearLayout.LayoutParams(FULL, titles.isEmpty() ? 0 : px(292), titles.isEmpty() ? 1 : 0));
+        page.addView(hero, new LinearLayout.LayoutParams(FULL, titles.isEmpty() ? 0 : px(224), titles.isEmpty() ? 1 : 0));
         LinearLayout tools = new LinearLayout(activity);
         tools.setGravity(Gravity.CENTER_VERTICAL);
         tools.setClipChildren(false);
@@ -418,7 +473,7 @@ final class PosterWall {
         if (titles.isEmpty()) {
             renderHero(null);
         } else {
-            page.addView(tools, new LinearLayout.LayoutParams(FULL, px(92)));
+            page.addView(tools, new LinearLayout.LayoutParams(FULL, px(80)));
             if (collectionId > 0) {
                 tools.addView(button("‹  合集", "collections", this::onBack), buttonParams());
             } else for (int i = 0; i < FILTERS.length; i++) {
@@ -447,13 +502,7 @@ final class PosterWall {
             tools.addView(button("元数据", "settings", openSettings), buttonParams());
             FrameLayout body = new FrameLayout(activity);
             page.addView(body, new LinearLayout.LayoutParams(FULL, 0, 1));
-            grid = new RecyclerView(activity);
-            grid.setClipToPadding(false);
-            grid.setPadding(px(4), px(3), px(4), px(12));
-            grid.setItemAnimator(null);
-            grid.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
-            gridLayout = new GridLayoutManager(activity, 6);
-            grid.setLayoutManager(gridLayout);
+            grid = new PosterGrid(activity);
             adapter = new GridAdapter();
             grid.setAdapter(adapter);
             body.addView(grid, new FrameLayout.LayoutParams(FULL, FULL));
@@ -463,8 +512,11 @@ final class PosterWall {
             updateSyncStatus();
             renderHero(active());
         }
+        PosterGrid rendered = grid;
+        int ticket = rendered == null ? 0 : rendered.navigation();
         if (restoreFocus) root.post(() -> {
-            if (closed || detail != null || statusOpen) return;
+            if (closed || !observing || detail != null || statusOpen || grid != rendered
+                    || rendered != null && rendered.navigation() != ticket) return;
             View target = focus.isEmpty() ? null : root.findViewWithTag(focus);
             if (target != null) target.requestFocus();
             else {
@@ -570,26 +622,18 @@ final class PosterWall {
         return visible.isEmpty() ? null : visible.get(0);
     }
 
+    private int indexOf(String key) {
+        for (int i = 0; i < visible.size(); i++) if (visible.get(i).key.equals(key)) return i;
+        return -1;
+    }
+
     private void focusCard() {
         if (grid == null || visible.isEmpty()) return;
-        int index = 0;
-        for (int i = 0; i < visible.size(); i++) if (visible.get(i).key.equals(activeKey)) { index = i; break; }
-        RecyclerView currentGrid = grid;
-        int position = index;
-        RecyclerView.ViewHolder visibleCard = currentGrid.findViewHolderForAdapterPosition(position);
-        if (visibleCard != null && ((Card) visibleCard).frame.requestFocus()) return;
-        currentGrid.getViewTreeObserver().addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
-            @Override public boolean onPreDraw() {
-                currentGrid.getViewTreeObserver().removeOnPreDrawListener(this);
-                if (grid == currentGrid && detail == null && !closed) {
-                    RecyclerView.ViewHolder holder = currentGrid.findViewHolderForAdapterPosition(position);
-                    if (holder != null) ((Card) holder).frame.requestFocus();
-                    else currentGrid.requestFocus();
-                }
-                return true;
-            }
-        });
-        gridLayout.scrollToPositionWithOffset(index, 0);
+        int index = Math.max(0, indexOf(activeKey));
+        RecyclerView.ViewHolder card = grid.findViewHolderForAdapterPosition(index);
+        if (card != null && card.itemView.getTop() >= 0 && card.itemView.getBottom() <= grid.getHeight()
+                && ((Card) card).frame.requestFocus()) return;
+        grid.reveal(index, activeSlot);
     }
 
     private void search() {
@@ -643,24 +687,46 @@ final class PosterWall {
         PosterWallTitle title = entry.title;
         PosterLibrary.Item version = preferredFormat(title);
         if (version == null) version = title.preferred;
-        background(hero, entry.name(), title.value("backdrop"), "", version, title.progress.get(version.key));
+        // Keep the focal area of a 16:9 still on the right instead of cropping it to a narrow strip.
+        int ink = theme.isAurora() ? 0xFF101420 : 0xFF101216;
+        hero.setBackgroundColor(ink);
+        FrameLayout stage = new FrameLayout(activity);
+        hero.addView(stage, new FrameLayout.LayoutParams(px(856), FULL, Gravity.END));
+        background(stage, entry.name(), title.value("backdrop"), "", version, title.progress.get(version.key));
+        View fade = new View(activity);
+        fade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{ink, ink & 0xE6FFFFFF, ink & 0x42FFFFFF, ink & 0x00FFFFFF}));
+        stage.addView(fade, new FrameLayout.LayoutParams(FULL, FULL));
+        String logoUrl = entry.collection ? "" : title.value("logo");
+        if (!logoUrl.isEmpty()) {
+            ImageView logo = image(ImageView.ScaleType.FIT_END);
+            FrameLayout.LayoutParams logoBox = new FrameLayout.LayoutParams(px(242), px(78), Gravity.END | Gravity.BOTTOM);
+            logoBox.rightMargin = px(30);
+            logoBox.bottomMargin = px(20);
+            stage.addView(logo, logoBox);
+            art.load(logo, logoUrl, 540, null);
+        }
         LinearLayout copy = column();
-        copy.setPadding(px(46), px(20), px(24), px(22));
-        copy.setGravity(Gravity.BOTTOM);
-        copy.addView(text(entry.collection ? "电影合集" : title.series ? "剧集" : "电影", 21, theme.textSecondary));
-        titleArt(copy, entry.name(), entry.collection ? "" : title.value("logo"), 62, 92);
+        copy.setPadding(px(32), px(10), px(24), px(10));
+        copy.setGravity(Gravity.CENTER_VERTICAL);
+        TextView name = text(entry.name(), 44, theme.textPrimary);
+        name.setTypeface(LumaTheme.TYPE_BOLD);
+        copy.addView(name);
+        String score = title.value("tmdbRating");
+        String facts = entry.collection ? entry.label() : PosterWallTitle.join("   ·   ", title.facts(),
+                score.isEmpty() ? "" : "TMDB  " + score, title.series || title.files.size() > 1 ? title.editions() : "");
+        if (!facts.isEmpty()) copy.addView(text(facts, 23, theme.textPrimary));
         String added = filter == 0 && entry.addedAt > 0 ? addedDate.format(new java.util.Date(entry.addedAt)) + " 添加" : "";
-        String facts = entry.collection ? entry.label() : PosterWallTitle.join("   ·   ", added, title.facts(),
-                TextUtils.join(" / ", version.parsed.specs), title.files.size() > 1 ? title.editions() : "", title.sources());
-        if (!facts.isEmpty()) copy.addView(text(facts, 25, theme.textPrimary));
+        String sourceLine = PosterWallTitle.join("   ·   ", TextUtils.join(" / ", version.parsed.specs), title.sources(), added);
+        if (!entry.collection) copy.addView(text(sourceLine, 21, theme.textSecondary));
         String overview = title.value("overview");
         if (!entry.collection && !overview.isEmpty()) {
-            TextView blurb = text(overview, 23, theme.textSecondary);
-            blurb.setPadding(0, px(7), 0, 0);
+            TextView blurb = text(overview, 22, 0xFFCCD0D8);
+            blurb.setPadding(0, px(9), 0, 0);
             blurb.setMaxLines(2);
             copy.addView(blurb);
         }
-        hero.addView(copy, new FrameLayout.LayoutParams(px(1150), FULL));
+        hero.addView(copy, new FrameLayout.LayoutParams(px(1080), FULL));
     }
 
     void background(FrameLayout frame, String seed, String url, String original,
@@ -681,7 +747,7 @@ final class PosterWall {
             frame.addView(fullSize, new FrameLayout.LayoutParams(FULL, FULL));
             art.load(backdrop, url, 1680, null);
             art.load(fullSize, original, Math.min(3840, width), null);
-        } else art.load(backdrop, url, 1680, null);
+        } else art.load(backdrop, url, frame == root ? 1680 : 1024, null);
         View shade = new View(activity);
         shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
                 new int[]{0xF20A0C10, 0xDA0A0C10, 0x620A0C10, 0x160A0C10}));
@@ -714,17 +780,18 @@ final class PosterWall {
             return id;
         }
         @Override public int getItemCount() { return visible.size(); }
-        @Override public Card onCreateViewHolder(ViewGroup parent, int type) { return new Card(column()); }
+        @Override public Card onCreateViewHolder(ViewGroup parent, int type) { return new Card(((PosterGrid) parent).new Tile()); }
         @Override public void onBindViewHolder(Card holder, int position) { holder.bind(visible.get(position)); }
         @Override public void onViewAttachedToWindow(Card holder) {
-            if (holder.bound != null && holder.image.getDrawable() == null) holder.bind(holder.bound);
+            if (holder.bound == null) return;
+            ImageView target = holder.bound.cover().isEmpty() ? holder.preview : holder.image;
+            if (target.getDrawable() == null && !art.loading(target)) holder.bind(holder.bound);
         }
         @Override public void onViewRecycled(Card holder) {
             holder.bound = null;
-            holder.image.setTag(null);
-            holder.image.setImageDrawable(null);
-            holder.preview.setTag(null);
-            holder.preview.setImageDrawable(null);
+            holder.frame.applyFocusVisuals(false, false);
+            art.clear(holder.image);
+            art.clear(holder.preview);
         }
     }
 
@@ -732,26 +799,15 @@ final class PosterWall {
         final TvFocusFrame frame;
         final CinemaArtworkView fallback;
         final ImageView image, preview;
-        final TextView lettering, name, sub;
+        final TextView lettering, name, badge;
         final LinearLayout progress;
         final View elapsed, remaining;
         Entry bound;
 
         Card(LinearLayout item) {
             super(item);
-            item.setPadding(px(10), px(9), px(10), px(11));
-            item.setClipChildren(false);
-            item.setClipToPadding(false);
-            frame = new TvFocusFrame(activity, theme, TvFocusFrame.Style.CARD, theme.cardRadiusPx);
-            FrameLayout ratio = new FrameLayout(activity) {
-                @Override protected void onMeasure(int widthSpec, int heightSpec) {
-                    int w = MeasureSpec.getSize(widthSpec);
-                    super.onMeasure(widthSpec, MeasureSpec.makeMeasureSpec(w * 3 / 2, MeasureSpec.EXACTLY));
-                }
-            };
-            ratio.setClipChildren(false);
-            ratio.addView(frame, new FrameLayout.LayoutParams(FULL, FULL));
-            item.addView(ratio, new LinearLayout.LayoutParams(FULL, WRAP));
+            frame = new TvFocusFrame(activity, theme, TvFocusFrame.Style.CARD, Math.min(13, theme.cardRadiusPx));
+            item.addView(frame, new LinearLayout.LayoutParams(WRAP, WRAP));
             fallback = new CinemaArtworkView(activity, theme);
             frame.addView(fallback, new FrameLayout.LayoutParams(FULL, FULL));
             preview = image(ImageView.ScaleType.CENTER_CROP);
@@ -760,7 +816,7 @@ final class PosterWall {
             captionShade.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                     new int[]{0, 0x11000000, 0xCA06070B}));
             frame.addView(captionShade, new FrameLayout.LayoutParams(FULL, FULL));
-            lettering = text("", 32, 0xFFF2EFE9);
+            lettering = text("", 24, 0xFFF2EFE9);
             lettering.setMaxLines(3);
             lettering.setGravity(Gravity.BOTTOM);
             lettering.setTypeface(Typeface.SERIF, Typeface.BOLD);
@@ -776,15 +832,25 @@ final class PosterWall {
             progress.addView(elapsed);
             progress.addView(remaining);
             frame.addView(progress, new FrameLayout.LayoutParams(FULL, px(7), Gravity.BOTTOM));
-            name = text("", 26, theme.textPrimary);
-            name.setPadding(0, px(8), 0, 0);
-            sub = text("", 21, theme.textSecondary);
-            item.addView(name);
-            item.addView(sub);
+            badge = text("", 16, 0xFFFFFFFF);
+            badge.setPadding(px(8), px(3), px(8), px(3));
+            GradientDrawable chip = new GradientDrawable();
+            chip.setColor(0xE0101218);
+            chip.setCornerRadius(px(6));
+            badge.setBackground(chip);
+            FrameLayout.LayoutParams corner = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP | Gravity.END);
+            corner.setMargins(px(7), px(7), px(7), 0);
+            frame.addView(badge, corner);
+            name = text("", 22, theme.textSecondary);
+            name.setGravity(Gravity.CENTER);
+            name.setPadding(px(7), px(8), px(7), 0);
+            item.addView(name, new LinearLayout.LayoutParams(FULL, px(38)));
             frame.setOnClickListener(v -> { if (bound != null) open(bound); });
             frame.setFocusObserver((view, focused) -> {
+                name.setTextColor(focused ? theme.textPrimary : theme.textSecondary);
                 if (focused && bound != null && detail == null) {
                     activeKey = bound.key;
+                    if (grid != null) activeSlot = grid.focusedSlot();
                     root.removeCallbacks(updateFocusedHero);
                     root.postDelayed(updateFocusedHero, 120);
                 }
@@ -794,22 +860,20 @@ final class PosterWall {
         void bind(Entry entry) {
             bound = entry;
             name.setText(entry.name());
-            sub.setText(entry.label());
+            boolean multiple = entry.collection || entry.title.files.size() > 1;
+            badge.setVisibility(multiple ? View.VISIBLE : View.GONE);
+            if (multiple) badge.setText(entry.collection ? entry.label() : entry.title.editions());
             lettering.setText(entry.name());
             fallback.configure(entry.name(), theme, false, false, theme.cardRadiusPx);
             frame.setPaletteSeed(entry.key);
             frame.setContentDescription(entry.name() + "，" + entry.label());
-            String url = entry.title.value("poster");
-            if (url.isEmpty()) url = entry.title.value("textlessPoster");
-            art.load(image, url, 540, null);
+            String url = entry.cover();
+            art.load(image, url, COVER_EDGE, null);
             PosterLibrary.Item edition = preferredFormat(entry.title);
             if (edition == null) edition = entry.title.preferred;
             JSONObject watched = entry.title.progress.get(edition.key);
             if (url.isEmpty()) PosterPreview.load(activity, edition, watched, preview, 480);
-            else {
-                preview.setTag(null);
-                preview.setImageDrawable(null);
-            }
+            else art.clear(preview);
             float ratio = watched == null || entry.collection ? 0 : WatchHistory.progressRatio(watched);
             progress.setVisibility(ratio > 0 ? View.VISIBLE : View.GONE);
             if (ratio > 0) {
@@ -821,6 +885,7 @@ final class PosterWall {
 
     private void open(Entry entry) {
         root.removeCallbacks(updateFocusedHero);
+        if (grid != null) activeSlot = grid.focusedSlot();
         activeKey = entry.key;
         if (entry.collection) {
             collectionId = entry.title.collectionId();
@@ -858,7 +923,6 @@ final class PosterWall {
 
     private void releaseGalleryViews() {
         grid = null;
-        gridLayout = null;
         adapter = null;
         hero = null;
         count = null;
@@ -870,7 +934,7 @@ final class PosterWall {
 
     private void focusAction(String key) {
         root.post(() -> {
-            if (closed || detail == null) return;
+            if (closed || !observing || detail == null) return;
             View target = root.findViewWithTag(key);
             if (target == null) target = root.findViewWithTag(factsOpen ? "return" : "play");
             if (target != null) target.requestFocus();

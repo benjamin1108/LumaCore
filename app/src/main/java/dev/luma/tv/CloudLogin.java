@@ -99,7 +99,12 @@ final class CloudLogin {
     }
     static int generation(String mode) { return state.generation(mode); }
     static boolean needsLogin(String mode) { return state.needsLogin(mode); }
-    static void connected(String mode) { state.connected(mode); }
+    private static int accountRevision;
+    static int accountRevision() { return accountRevision; }
+    static void connected(String mode) {
+        accountRevision++;
+        state.connected(mode);
+    }
 
     // Only accept results from the same foreground check and login, even after
     // a new QR login for the same account (which can retain its library scope).

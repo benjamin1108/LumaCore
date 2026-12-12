@@ -82,7 +82,11 @@ final class PosterLibraryPath {
     }
 
     boolean accepts(String name, boolean knownEpisode) {
-        if (excluded || !bdmv.isEmpty() || name == null || PosterExtras.filename(name)) return false;
+        return name != null && !PosterExtras.filename(name) && acceptsVideoName(name, knownEpisode);
+    }
+
+    boolean acceptsVideoName(String name, boolean knownEpisode) {
+        if (excluded || !bdmv.isEmpty()) return false;
         if (ambiguous.isEmpty() || knownEpisode) return true;
         MediaTitleParser.Info parsed = MediaTitleParser.parse(name);
         if (!parsed.episodeBadge.isEmpty()) return true;

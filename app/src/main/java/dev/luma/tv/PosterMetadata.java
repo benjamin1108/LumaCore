@@ -10,9 +10,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import okhttp3.HttpUrl;
@@ -137,6 +139,35 @@ final class PosterMetadata {
         if (primary.manualId > 0) return primary.data;
         JSONObject scoped = cachedSubtitle(alias);
         return scoped == null ? primary.data : scoped;
+    }
+
+    /** Load visible metadata from SQLite in batches, including stale matches for offline use.
+     * Only fresh positive hits can skip the background lookup. A miss can still match by file.
+     */
+    Set<String> cachedForWall(List<PosterWallTitle> aliases) {
+        Set<String> ready = new HashSet<>();
+        for (int start = 0; start < aliases.size(); start += 200) {
+            if (Thread.currentThread().isInterrupted()) break;
+            int end = Math.min(aliases.size(), start + 200);
+            List<String> keys = new ArrayList<>((end - start) * 2);
+            for (int i = start; i < end; i++) {
+                PosterWallTitle alias = aliases.get(i);
+                keys.add(key(alias));
+                keys.add(alias.files.isEmpty() ? "" : subtitleKey(alias));
+            }
+            Map<String, Entry> entries = cache.readMany(keys);
+            for (int i = start; i < end; i++) {
+                PosterWallTitle alias = aliases.get(i);
+                int offset = (i - start) * 2;
+                Entry primary = entries.get(keys.get(offset));
+                Entry scoped = entries.get(keys.get(offset + 1));
+                Entry hit = primary != null && primary.manualId > 0 || scoped == null || scoped.data == null
+                        ? primary : scoped;
+                alias.meta = hit == null ? null : hit.data;
+                if (alias.meta != null && fresh(hit)) ready.add(alias.key);
+            }
+        }
+        return ready;
     }
 
     private JSONObject cachedSubtitle(PosterWallTitle alias) {
@@ -338,6 +369,10 @@ final class PosterMetadata {
             int count = Math.min(4, distinct.size());
             for (int i=0; i<count; i++) samples.add(distinct.get(i * (distinct.size()-1) / Math.max(1,count-1)));
         }
+        return new SubtitlePlan(subtitleKey(alias), samples);
+    }
+
+    private static String subtitleKey(PosterWallTitle alias) {
         List<String> identities = new ArrayList<>(alias.files.size() + 1);
         for (PosterLibrary.Item file : alias.files) {
             identities.add(PosterLibrary.keyOf(file.key, Long.toString(file.size), file.parsed.episodeBadge));
@@ -345,7 +380,7 @@ final class PosterMetadata {
         Collections.sort(identities);
         identities.add(key(alias));
         String identity = SubtitleMemory.digest(PosterLibrary.keyOf(identities.toArray(new String[0])));
-        return new SubtitlePlan("subtitle/v1/" + identity, samples);
+        return "subtitle/v1/" + identity;
     }
 
     private JSONObject resolveSubtitle(PosterWallTitle alias, boolean force, Map<HttpUrl, JSONObject> pages) {
@@ -483,21 +518,34 @@ final class PosterMetadata {
             throw new IllegalStateException("Unknown poster metadata schema");
         }
 
-        Entry read(String key) {
+        private static Entry entry(Cursor row) {
             Entry entry = new Entry();
-            try (Cursor row = getReadableDatabase().rawQuery(
-                    "SELECT revision, expires, manual_id, data FROM metadata WHERE identity=?", new String[]{key})) {
-                if (row.moveToFirst()) {
-                    entry.revision = row.getString(0);
-                    entry.expires = row.getLong(1);
-                    entry.manualId = row.getInt(2);
-                    if (!row.isNull(3)) {
-                        try { entry.data = new JSONObject(row.getString(3)); }
-                        catch (JSONException e) { entry.expires = 0; }
-                    }
-                }
+            entry.revision = row.getString(0);
+            entry.expires = row.getLong(1);
+            entry.manualId = row.getInt(2);
+            if (!row.isNull(3)) {
+                try { entry.data = new JSONObject(row.getString(3)); }
+                catch (JSONException e) { entry.expires = 0; }
             }
             return entry;
+        }
+
+        Map<String, Entry> readMany(List<String> keys) {
+            Map<String, Entry> entries = new HashMap<>();
+            String params = android.text.TextUtils.join(",", Collections.nCopies(keys.size(), "?"));
+            try (Cursor row = getReadableDatabase().rawQuery(
+                    "SELECT revision, expires, manual_id, data, identity FROM metadata WHERE identity IN (" + params + ")",
+                    keys.toArray(new String[0]))) {
+                while (row.moveToNext()) entries.put(row.getString(4), entry(row));
+            }
+            return entries;
+        }
+
+        Entry read(String key) {
+            try (Cursor row = getReadableDatabase().rawQuery(
+                    "SELECT revision, expires, manual_id, data FROM metadata WHERE identity=?", new String[]{key})) {
+                return row.moveToFirst() ? entry(row) : new Entry();
+            }
         }
 
         void store(String key, String revision, int manualId, JSONObject data, long ttl) {

@@ -24,6 +24,22 @@ public final class PosterWallTitleChecks {
     }
 
     static void run() throws Exception {
+        for (int count : new int[]{1, 9, 10, 17, 18, 260, 261, 270}) {
+            for (int column = 0; column < Math.min(count, PosterGrid.COLUMNS); column++) {
+                int position = column;
+                for (int step = 0; step < 60; step++) {
+                    int next = PosterGrid.next(position, count, 1, column);
+                    check(next >= position && next < count, "continuous down never reverses or escapes");
+                    position = next;
+                }
+                check(position / PosterGrid.COLUMNS == (count - 1) / PosterGrid.COLUMNS, "reaches final row");
+                while (position >= PosterGrid.COLUMNS) {
+                    position = PosterGrid.next(position, count, -1, column);
+                    check(position % PosterGrid.COLUMNS == column, "up from a short row restores the preferred column");
+                }
+                check(PosterGrid.next(position, count, -1, column) == -1, "up from the first row reaches filters");
+            }
+        }
         check(PosterWallTitle.group(Arrays.asList(item(CoreBridge.DRIVE_XUNLEI, "alpha", "video.mkv"),
                 item(CoreBridge.DRIVE_XUNLEI, "beta", "video.mkv")), Collections.emptyList()).size() == 2,
                 "each undated placeholder can acquire its own match from subtitle evidence");

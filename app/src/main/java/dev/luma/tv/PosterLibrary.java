@@ -205,7 +205,13 @@ final class PosterLibrary extends SQLiteOpenHelper {
     }
 
     static List<Item> videos(Context context) {
-        return videos(context, null, null);
+        // Serialize only full wall snapshots. A playback lookup never rewrites the index.
+        synchronized (PosterNameIndex.class) {
+            PosterNameIndex names = new PosterNameIndex(context.getCacheDir());
+            List<Item> items = videos(context, null, null, names);
+            names.save();
+            return items;
+        }
     }
 
     /** Resolve the exact edition when playback starts outside the poster wall, including file-scoped matches. */
@@ -219,7 +225,7 @@ final class PosterLibrary extends SQLiteOpenHelper {
             try (Cursor row = store(c).getReadableDatabase().rawQuery(
                     "SELECT title,year FROM files WHERE video=1 AND mode=? AND scope=? AND " + where + " LIMIT 1", args)) {
                 if (row.moveToFirst()) {
-                    List<Item> editions = videos(c, row.getString(0), row.getString(1));
+                    List<Item> editions = videos(c, row.getString(0), row.getString(1), null);
                     for (PosterWallTitle alias : PosterWallTitle.group(editions, java.util.Collections.emptyList())) {
                         for (Item f : alias.files) {
                             if (f.mode.equals(mode) && f.scope.equals(scope) && (local
@@ -237,7 +243,7 @@ final class PosterLibrary extends SQLiteOpenHelper {
         return PosterWallTitle.group(java.util.Collections.singletonList(file), java.util.Collections.emptyList()).get(0);
     }
 
-    private static List<Item> videos(Context context, String title, String year) {
+    private static List<Item> videos(Context context, String title, String year, PosterNameIndex names) {
         List<Item> result = new ArrayList<>();
         PosterClipFilter<Item> clips = new PosterClipFilter<>();
         Set<String> discs = new java.util.HashSet<>();
@@ -256,15 +262,22 @@ final class PosterLibrary extends SQLiteOpenHelper {
                 Folder f = new Folder(c.getString(0), c.getString(1), c.getString(2), c.getString(3), "", false, c.getString(13));
                 PosterLibraryPath location = locations.get(f.path);
                 if (location == null) { location = new PosterLibraryPath(f.path); locations.put(f.path, location); }
-                if (!location.accepts(c.getString(5), c.getInt(12) > 0)
-                        || PosterLibraryPath.iso(c.getString(5)) && c.getString(14).isEmpty()) continue;
+                String name = c.getString(5);
+                if (PosterLibraryPath.iso(name) && c.getString(14).isEmpty()) continue;
+                MediaTitleParser.Info info;
+                if (names != null) {
+                    info = names.accepted(name, location, c.getInt(12) > 0);
+                    if (info == null) continue;
+                } else {
+                    if (!location.accepts(name, c.getInt(12) > 0)) continue;
+                    info = MediaTitleParser.parse(name);
+                }
                 FolderMediaHelper.SiblingItem sibling = new FolderMediaHelper.SiblingItem(
-                        c.getString(4), c.getString(5), c.getString(6), c.getString(7), false, c.getLong(8), "", "", c.getLong(15));
+                        c.getString(4), name, c.getString(6), c.getString(7), false, c.getLong(8), "", "", c.getLong(15));
                 if (PosterLibraryPath.localArtifact(f.mode, sibling.name, sibling.size)) {
                     deferClip(context, clips, f, sibling, c.getInt(12) > 0, null);
                     continue;
                 }
-                MediaTitleParser.Info info = MediaTitleParser.parse(sibling.name);
                 if (c.getInt(12) > 0 && info.episodeBadge.isEmpty()) {
                     info = PosterLibraryScanner.episodeInfo(info, c.getString(9), c.getString(10),
                             c.getInt(11), c.getInt(12), MediaTitleParser.parse(f.name));

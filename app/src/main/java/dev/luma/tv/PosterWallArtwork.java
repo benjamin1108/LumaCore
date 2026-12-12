@@ -1,6 +1,7 @@
 package dev.luma.tv;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.os.Handler;
@@ -10,9 +11,7 @@ import android.util.LruCache;
 import android.view.View;
 import android.widget.ImageView;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -23,6 +22,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import okhttp3.Cache;
 import okhttp3.CacheControl;
+import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -34,11 +34,13 @@ final class PosterWallArtwork {
     private static PosterWallArtwork instance;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService downloads = Executors.newFixedThreadPool(3);
+    private final ExecutorService disk = Executors.newFixedThreadPool(2);
     private final Map<String, RequestGroup> pending = new HashMap<>();
     private final LruCache<String, Long> failures = new LruCache<>(150);
     private final LruCache<String, Bitmap> memory;
     private final OkHttpClient http;
-    private final File scratch;
+    private final SharedPreferences home;
+    private int ahead;
 
     static synchronized PosterWallArtwork get(Context context) {
         if (instance == null) instance = new PosterWallArtwork(context.getApplicationContext());
@@ -46,8 +48,8 @@ final class PosterWallArtwork {
     }
 
     private PosterWallArtwork(Context context) {
-        scratch = context.getCacheDir();
-        int bytes = (int) Math.min(24L << 20, Runtime.getRuntime().maxMemory() / 10);
+        home = context.getSharedPreferences("wall-artwork", Context.MODE_PRIVATE);
+        int bytes = (int) Math.min(32L << 20, Runtime.getRuntime().maxMemory() / 8);
         memory = new LruCache<String, Bitmap>(bytes) {
             @Override protected int sizeOf(String key, Bitmap bitmap) {
                 return bitmap.getAllocationByteCount();
@@ -62,6 +64,7 @@ final class PosterWallArtwork {
     private static final class RequestGroup {
         final List<Target> targets = new ArrayList<>();
         volatile boolean canceled;
+        int ahead;
     }
 
     private final class Target implements View.OnAttachStateChangeListener {
@@ -95,24 +98,90 @@ final class PosterWallArtwork {
 
     void load(ImageView image, String url, int maxEdge, Runnable loaded) {
         if (!url.startsWith("https://")) {
-            detach(image, image.getTag());
-            image.setTag(null);
-            image.setImageDrawable(null);
+            clear(image);
             return;
         }
         String key = maxEdge + "/" + url;
-        loadBitmap(image, key, () -> fetch(url, maxEdge), loaded);
+        RequestGroup group = bind(image, key, loaded);
+        if (group != null) readArtwork(key, group, url, maxEdge);
+    }
+
+    void clear(ImageView image) {
+        detach(image, image.getTag());
+        image.setTag(null);
+        image.setImageDrawable(null);
+    }
+
+    boolean loading(ImageView image) {
+        RequestGroup group = pending.get(image.getTag());
+        if (group == null) return false;
+        for (Target target : group.targets) if (target.image.get() == image) return true;
+        return false;
+    }
+
+    // Only remember public artwork. No source URI, file ID, private thumbnail or token.
+    void rememberHome(List<String> urls) {
+        List<String> safe = new ArrayList<>();
+        for (String url : urls) {
+            if (!url.startsWith("https://") || url.length() > 2048) continue;
+            HttpUrl parsed = HttpUrl.parse(url);
+            if (parsed != null && parsed.query() == null && parsed.fragment() == null
+                    && parsed.username().isEmpty() && parsed.password().isEmpty()) safe.add(url);
+        }
+        String value = android.text.TextUtils.join("\n", safe);
+        if (!value.equals(home.getString("covers", ""))) home.edit().putString("covers", value).apply();
+    }
+
+    void warmHome(int edge) {
+        // Start disk decoding alongside the library query. Never use a saved URL
+        // for a network request until a live row actually asks for it.
+        disk.execute(() -> {
+            String[] urls = home.getString("covers", "").split("\n");
+            main.post(() -> {
+                for (String url : urls) preload(url, edge, 0);
+            });
+        });
+    }
+
+    void nextRow(List<String> urls, int edge) {
+        ahead++;
+        for (String url : urls) preload(url, edge, ahead);
+    }
+
+    private void preload(String url, int edge, int row) {
+        if (!url.startsWith("https://")) return;
+        String key = edge + "/" + url;
+        if (memory.get(key) != null || coolingDown(key)) return;
+        RequestGroup group = pending.get(key);
+        if (group != null) {
+            if (row != 0) group.ahead = row;
+            return;
+        }
+        group = new RequestGroup();
+        group.ahead = row;
+        pending.put(key, group);
+        readArtwork(key, group, url, edge);
     }
 
     interface BitmapSource { Bitmap read(); }
 
     void loadBitmap(ImageView image, String key, BitmapSource source, Runnable loaded) {
+        RequestGroup group = bind(image, key, loaded);
+        if (group != null) download(key, group, source);
+    }
+
+    private boolean coolingDown(String key) {
+        Long retryAt = failures.get(key);
+        return retryAt != null && retryAt > SystemClock.uptimeMillis();
+    }
+
+    private RequestGroup bind(ImageView image, String key, Runnable loaded) {
         if (key.equals(image.getTag()) && image.getDrawable() != null) {
             if (loaded != null) loaded.run();
-            return;
+            return null;
         }
         if (!key.equals(image.getTag())) detach(image, image.getTag());
-        image.setImageDrawable(null);
+        else if (loading(image)) return null;
         image.setTag(key);
         image.animate().cancel();
         image.setAlpha(1f);
@@ -120,83 +189,98 @@ final class PosterWallArtwork {
         if (hit != null) {
             image.setImageBitmap(hit);
             if (loaded != null) loaded.run();
-            return;
+            return null;
         }
-        Long retryAt = failures.get(key);
-        if (retryAt != null && retryAt > SystemClock.uptimeMillis()) return;
+        image.setImageDrawable(null);
+        if (coolingDown(key)) return null;
         Target target = new Target(image, key, loaded);
+        image.addOnAttachStateChangeListener(target);
         RequestGroup requests = pending.get(key);
         if (requests != null) {
-            for (Target other : requests.targets) if (other.image.get() == image) return;
-            image.addOnAttachStateChangeListener(target);
             requests.targets.add(target);
-            return;
+            return null;
         }
         final RequestGroup group = new RequestGroup();
-        image.addOnAttachStateChangeListener(target);
         group.targets.add(target);
         pending.put(key, group);
-        downloads.execute(() -> {
+        return group;
+    }
+
+    private void readArtwork(String key, RequestGroup group, String url, int edge) {
+        disk.execute(() -> {
             if (group.canceled) return;
-            Bitmap result = source.read();
+            Bitmap result = fetch(url, edge, true);
             main.post(() -> {
                 if (pending.get(key) != group) return;
-                pending.remove(key);
-                if (result == null) failures.put(key, SystemClock.uptimeMillis() + 30000);
-                else memory.put(key, result);
-                for (Target entry : group.targets) {
-                    ImageView view = entry.image.get();
-                    if (view == null) continue;
-                    view.removeOnAttachStateChangeListener(entry);
-                    if (result == null || !key.equals(view.getTag())) continue;
-                    view.setImageBitmap(result);
-                    view.setAlpha(0f);
-                    view.animate().alpha(1f).setDuration(170).start();
-                    if (entry.loaded != null) entry.loaded.run();
+                if (result != null) {
+                    finish(key, group, result);
+                } else if (!group.targets.isEmpty() || group.ahead != 0 && group.ahead == ahead) {
+                    download(key, group, () -> fetch(url, edge, false));
+                } else {
+                    pending.remove(key);
                 }
             });
         });
     }
 
-    private Bitmap fetch(String url, int maxEdge) {
+    private void download(String key, RequestGroup group, BitmapSource source) {
+        downloads.execute(() -> {
+            if (group.canceled) return;
+            Bitmap result = source.read();
+            main.post(() -> finish(key, group, result));
+        });
+    }
+
+    private void finish(String key, RequestGroup group, Bitmap result) {
+        if (pending.get(key) != group) return;
+        pending.remove(key);
+        if (result == null) failures.put(key, SystemClock.uptimeMillis() + 30000);
+        else memory.put(key, result);
+        for (Target entry : group.targets) {
+            ImageView view = entry.image.get();
+            if (view == null) continue;
+            view.removeOnAttachStateChangeListener(entry);
+            if (result == null || !key.equals(view.getTag())) continue;
+            view.setImageBitmap(result);
+            if (entry.loaded != null) entry.loaded.run();
+        }
+    }
+
+    private Bitmap fetch(String url, int maxEdge, boolean cachedOnly) {
         try {
-            Request request = new Request.Builder().url(url).build();
-            try (Response cached = http.newCall(request.newBuilder()
-                    .cacheControl(CacheControl.FORCE_CACHE).build()).execute()) {
-                if (cached.isSuccessful()) return decode(cached.body(), maxEdge);
-            }
-            try (Response response = http.newCall(request).execute()) {
+            Request.Builder request = new Request.Builder().url(url);
+            if (cachedOnly) request.cacheControl(CacheControl.FORCE_CACHE);
+            try (Response response = http.newCall(request.build()).execute()) {
                 return response.isSuccessful() ? decode(response.body(), maxEdge) : null;
             }
-        } catch (IOException | IllegalArgumentException ignored) {
+        } catch (IOException | IllegalArgumentException | OutOfMemoryError ignored) {
             return null;
         }
     }
 
     Bitmap decode(ResponseBody body, int maxEdge) throws IOException {
         if (body == null || body.contentLength() > MAX_BYTES) return null;
-        File encoded = File.createTempFile("wall-decode-", ".tmp", scratch);
-        try {
-            try (InputStream input = body.byteStream(); FileOutputStream out = new FileOutputStream(encoded)) {
-                byte[] chunk = new byte[16384];
-                int total = 0, count;
-                while ((count = input.read(chunk)) != -1) {
-                    total += count;
-                    if (total > MAX_BYTES) return null;
-                    out.write(chunk, 0, count);
-                }
-            }
-            return decodeFile(encoded, maxEdge);
-        } finally {
-            if (!encoded.delete()) encoded.deleteOnExit();
-        }
+        // Bound unknown-length responses too. Peek reads the bounds without
+        // consuming the original buffer or writing a second copy to disk.
+        okio.BufferedSource source = body.source();
+        if (source.request(MAX_BYTES + 1L)) return null;
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        BitmapFactory.decodeStream(source.peek().inputStream(), null, options);
+        if (!sample(options, maxEdge)) return null;
+        return BitmapFactory.decodeStream(source.inputStream(), null, options);
     }
 
     static Bitmap decodeFile(File encoded, int maxEdge) {
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inJustDecodeBounds = true;
         BitmapFactory.decodeFile(encoded.getAbsolutePath(), options);
-        if (options.outWidth <= 0 || options.outHeight <= 0) return null;
+        if (!sample(options, maxEdge)) return null;
+        return BitmapFactory.decodeFile(encoded.getAbsolutePath(), options);
+    }
+
+    private static boolean sample(BitmapFactory.Options options, int maxEdge) {
+        if (options.outWidth <= 0 || options.outHeight <= 0 || maxEdge < 1) return false;
         int longest = Math.max(options.outWidth, options.outHeight);
         long decodedBytes = (long) options.outWidth * options.outHeight * 4;
         long budget = Math.min(32L << 20, Runtime.getRuntime().maxMemory() / 12);
@@ -206,6 +290,6 @@ final class PosterWallArtwork {
             options.inSampleSize *= 2;
         }
         options.inJustDecodeBounds = false;
-        return BitmapFactory.decodeFile(encoded.getAbsolutePath(), options);
+        return true;
     }
 }
