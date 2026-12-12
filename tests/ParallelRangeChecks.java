@@ -81,7 +81,14 @@ public final class ParallelRangeChecks {
                 }
 
                 public Timeout timeout() { return Timeout.NONE; }
-                public void close() { closed.incrementAndGet(); }
+                public void close() {
+                    if (mode == Mode.CAPPED_UNKNOWN && code == 416) {
+                        // Make completion-before-close reproducible even on faster devices.
+                        try { Thread.sleep(60); }
+                        catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                    }
+                    closed.incrementAndGet();
+                }
             };
             ResponseBody body = new ResponseBody() {
                 final BufferedSource buffered = Okio.buffer(source);
@@ -146,7 +153,7 @@ public final class ParallelRangeChecks {
         } finally {
             source.close();
         }
-        check(server.opened.get() == server.closed.get(), "Response leaked");
+        check(server.opened.get() == server.closed.get(), "Response leaked in " + mode);
         long fetched = server.delivered.get();
         if (mode == Mode.FULL) check(fetched <= 8192, "Whole-file response over-read");
         if (mode == Mode.MIXED) check(fetched < 3L * CHUNK, "Unbounded range fallback");

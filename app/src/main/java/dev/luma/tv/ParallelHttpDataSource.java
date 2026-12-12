@@ -420,41 +420,26 @@ final class ParallelHttpDataSource extends BaseDataSource {
             }
             // On retries 0..2 enforce slow-pipe circuit breaker; on later attempts allow full timeout
             long deadlineMs = attempt < 3 ? System.currentTimeMillis() + SLOW_CHUNK_MS : Long.MAX_VALUE;
+            byte[] bytes = null;
+            long backoff = 0;
             try (Response res = call.execute()) {
                 int code = res.code();
                 if (code == 416 && isEndOfInput(res, start)) {
-                    finishSlot(slot, new byte[0], null, null);
-                    return;
-                }
-                if (code == 503 || code == 429) {
+                    bytes = new byte[0];
+                } else if (code == 503 || code == 429) {
                     lastErr = new IOException("HTTP " + code);
-                    long backoff = 400L * (1L << Math.min(attempt, 3));
+                    backoff = 400L * (1L << Math.min(attempt, 3));
                     Log.w(TAG, "Rate-limited HTTP " + code + " on chunk " + idx + ", backoff " + backoff + "ms");
-                    waitForRetry(slot, backoff);
-                    continue;
-                }
-                if (code == 200) {
+                } else if (code == 200) {
                     lastErr = new RangeUnavailableException();
                     break;
-                }
-                if (code != 206) {
+                } else if (code != 206) {
                     lastErr = new IOException("HTTP " + code);
                     if (code < 500) break;
-                    waitForRetry(slot, 300L);
-                    continue;
-                }
-                byte[] bytes = readRange(res, start, end, deadlineMs);
-                if (cacheDir == null) {
-                    finishSlot(slot, bytes, null, null);
+                    backoff = 300L;
                 } else {
-                    File disk = writeToDisk(cacheDir, idx, bytes);
-                    if (disk != null) {
-                        finishSlot(slot, null, disk, null);
-                    } else {
-                        finishSlot(slot, bytes, null, null);
-                    }
+                    bytes = readRange(res, start, end, deadlineMs);
                 }
-                return;
             } catch (RangeUnavailableException e) {
                 lastErr = e;
                 break;
@@ -464,10 +449,20 @@ final class ParallelHttpDataSource extends BaseDataSource {
                 Log.d(TAG, "Circuit-breaker tripped on chunk " + idx + " attempt=" + attempt + ", retrying");
             } catch (IOException e) {
                 lastErr = e;
-                waitForRetry(slot, 300L);
+                bytes = null;
+                backoff = 300L;
             } finally {
                 slot.call = null;
             }
+            // Release the response before waking the consumer, including the final 416.
+            // Otherwise the player can close the source while the HTTP body is still open.
+            if (slot.cancelled) return;
+            if (bytes != null) {
+                File disk = cacheDir == null || bytes.length == 0 ? null : writeToDisk(cacheDir, idx, bytes);
+                finishSlot(slot, disk == null ? bytes : null, disk, null);
+                return;
+            }
+            if (backoff > 0) waitForRetry(slot, backoff);
         }
         finishSlot(slot, null, null, lastErr != null ? lastErr : new IOException("Chunk fetch failed"));
     }
