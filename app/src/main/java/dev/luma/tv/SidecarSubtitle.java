@@ -179,6 +179,12 @@ final class SidecarSubtitle {
         return entries.isEmpty();
     }
 
+    List<SubtitleTimeline.Point> timeline() {
+        List<SubtitleTimeline.Point> points = new ArrayList<>();
+        for (Entry entry : entries) SubtitleTimeline.add(points, entry.startMs, entry.endMs);
+        return points;
+    }
+
     List<Cue> cuesAt(long positionMs) {
         return cuesAt(positionMs, 0L);
     }

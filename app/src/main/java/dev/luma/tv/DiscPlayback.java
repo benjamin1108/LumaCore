@@ -63,12 +63,13 @@ final class DiscPlayback {
                 .putExtra("variantLabel", "蓝光原盘").putExtra("positionMs", Math.max(0L, position));
     }
 
-    static MediaSource source(Context context, String mode, String manifest, Uri feature) throws Exception {
+    static MediaSource source(Context context, String mode, String manifest, Uri feature, EmbeddedSubtitleTimeline timeline) throws Exception {
         if (manifest == null || manifest.isEmpty()) throw new IOException("此原盘已不在当前片库，请重新扫描来源");
         JSONObject info = new JSONObject(manifest);
         JSONObject tracks = info.getJSONObject("tracks");
         JSONArray cuts = info.getJSONArray("cuts");
         ConcatenatingMediaSource2.Builder movie = new ConcatenatingMediaSource2.Builder().setMediaItem(MediaItem.fromUri(feature));
+        long elapsed = 0;
         for (int i = 0; i < cuts.length(); i++) {
             JSONArray cut = cuts.getJSONArray(i);
             JSONObject track = tracks.getJSONObject(cut.getString(0));
@@ -77,9 +78,11 @@ final class DiscPlayback {
                 try { return new DiscTransportSource(context, mode, track); }
                 catch (JSONException invalid) { throw new IllegalStateException("光盘索引损坏", invalid); }
             };
+            long baseUs = elapsed;
+            elapsed += out - in;
             ProgressiveMediaSource.Factory factory = new ProgressiveMediaSource.Factory(data,
-                    () -> new Extractor[] {new TsExtractor(TsExtractor.MODE_SINGLE_PMT,
-                            new TimestampAdjuster(0), new DiscPayloadReaders(), 1200 * 188)});
+                    () -> new Extractor[] {timeline.observe(new TsExtractor(TsExtractor.MODE_SINGLE_PMT,
+                            new TimestampAdjuster(0), new DiscPayloadReaders(), 1200 * 188), baseUs, in, out)});
             Uri clip = feature.buildUpon().appendPath(cut.getString(0) + ".ts").build();
             MediaSource segment = factory.createMediaSource(MediaItem.fromUri(clip));
             MediaSource clipped = new ClippingMediaSource.Builder(segment)

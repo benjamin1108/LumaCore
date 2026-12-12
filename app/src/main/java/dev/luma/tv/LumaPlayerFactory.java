@@ -36,11 +36,12 @@ public final class LumaPlayerFactory {
 
     public static ExoPlayer create(
             Context context, Uri mediaUri, String driveId, String userAgent, boolean parallel) {
-        return create(context, mediaUri, driveId, userAgent, parallel, false);
+        return create(context, mediaUri, driveId, userAgent, parallel, false, new EmbeddedSubtitleTimeline());
     }
 
     static ExoPlayer create(
-            Context context, Uri mediaUri, String driveId, String userAgent, boolean parallel, boolean pcmOnly) {
+            Context context, Uri mediaUri, String driveId, String userAgent, boolean parallel, boolean pcmOnly,
+            EmbeddedSubtitleTimeline timeline) {
         String effectiveUa = TextUtils.isEmpty(userAgent) ? "LumaCore/1.0" : userAgent;
         String scheme = mediaUri == null ? "" : mediaUri.getScheme();
         boolean isHttp = "https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme);
@@ -61,7 +62,7 @@ public final class LumaPlayerFactory {
 
         ExoPlayer player = new ExoPlayer.Builder(context, renderers)
                 .setLoadControl(loadControl)
-                .setMediaSourceFactory(new DefaultMediaSourceFactory(sources))
+                .setMediaSourceFactory(new DefaultMediaSourceFactory(sources, timeline))
                 .build();
 
         AudioAttributes audio = new AudioAttributes.Builder()

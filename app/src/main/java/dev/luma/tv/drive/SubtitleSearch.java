@@ -100,6 +100,10 @@ public final class SubtitleSearch {
 
     /** Restore an explicit choice first, then try up to three distinct files in total. */
     public static List<Hit> automaticCandidates(List<Hit> hits, String savedId, int localRank) {
+        return automaticCandidates(hits, savedId, localRank, 3);
+    }
+
+    public static List<Hit> automaticCandidates(List<Hit> hits, String savedId, int localRank, int limit) {
         List<Hit> candidates = new ArrayList<>(3);
         HashSet<String> used = new HashSet<>();
         if (savedId != null && !savedId.isEmpty()) {
@@ -120,7 +124,7 @@ public final class SubtitleSearch {
             String id = hit.stableId();
             if (!used.add(id.isEmpty() ? hit.url.toString() : id)) continue;
             candidates.add(hit);
-            if (candidates.size() == 3) break;
+            if (candidates.size() >= limit) break;
         }
         return candidates;
     }
@@ -234,6 +238,28 @@ public final class SubtitleSearch {
                 return "text/vtt";
             default:
                 return null;
+        }
+    }
+
+    /** Read just the start of a candidate, including when the server ignores Range. */
+    public static String opening(Hit hit) throws IOException {
+        int limit = 48 * 1024;
+        okhttp3.Call call = HTTP.newCall(new Request.Builder().url(hit.url)
+                .header("User-Agent", "LumaTV/0.1")
+                .header("Range", "bytes=0-" + (limit - 1)).build());
+        call.timeout().timeout(2500, TimeUnit.MILLISECONDS);
+        try (Response response = call.execute()) {
+            if (!response.isSuccessful() || response.body() == null) throw new IOException("无法读取字幕片段");
+            byte[] bytes = response.peekBody(limit).bytes();
+            // Don't cut a multibyte character at the boundary of a partial response.
+            if (bytes.length == limit) {
+                boolean utf16 = bytes[0] == (byte) 0xff && bytes[1] == (byte) 0xfe
+                        || bytes[0] == (byte) 0xfe && bytes[1] == (byte) 0xff;
+                int last = bytes.length - 1;
+                while (last > 0 && bytes[last] != '\n') last--;
+                if (last > 0) bytes = Arrays.copyOf(bytes, utf16 ? (last + 2) & ~1 : last + 1);
+            }
+            return decodeSubtitle(bytes, hit.languageLabel);
         }
     }
 

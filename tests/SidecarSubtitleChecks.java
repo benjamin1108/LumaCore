@@ -18,6 +18,7 @@ import java.util.List;
 
 final class SidecarSubtitleChecks {
     static void run() {
+        checkTimelines();
         String fixture = "1\n00:00:01,000 --> 00:00:02,000\n{\\pos(98,255)}第一行\n\n"
                 + "2\n00:00:01,000 --> 00:00:02,000\nSecond line\n\n"
                 + "3\n00:00:01,000 --> 00:00:02,000\n{\\pos(286,255)}第一行\n\n"
@@ -34,6 +35,46 @@ final class SidecarSubtitleChecks {
         }
         System.out.println("PASS stereo subtitle duplicate removal and bilingual dialogue");
         checkBilingualRendering();
+    }
+
+    private static void checkTimelines() {
+        long[] times = {5100, 7800, 13600, 15800, 21900, 24900, 33000, 42100, 55100};
+        EmbeddedSubtitleTimeline timeline = new EmbeddedSubtitleTimeline();
+        timeline.sample(4, 1100, 2100);
+        java.util.List<SubtitleTimeline.Point> exact = new java.util.ArrayList<>();
+        java.util.List<SubtitleTimeline.Point> delayed = new java.util.ArrayList<>();
+        java.util.List<SubtitleTimeline.Point> early = new java.util.ArrayList<>();
+        SubtitleTimeline.add(delayed, 900, 2900);
+        for (int i = 0; i < times.length; i++) {
+            long t = times[i];
+            timeline.sample(1, t, t + 1600);
+            timeline.sample(1, t, t + 1600);
+            SubtitleTimeline.add(exact, t + 36, t + 1620);
+            if (i != 3) SubtitleTimeline.add(delayed, t + 2200 + (i % 2 * 20), t + 3800);
+            SubtitleTimeline.add(early, t - 3500, t - 1900);
+        }
+        java.util.List<SubtitleTimeline.Point> first = timeline.anchors();
+        check(first.size() == 8 && first.get(0).start == times[0], "separate streams and ignore duplicate cue positions");
+        SubtitleTimeline.Match clear = SubtitleTimeline.match(first, exact);
+        SubtitleTimeline.Match lag = SubtitleTimeline.match(first, delayed);
+        SubtitleTimeline.Match lead = SubtitleTimeline.match(first, early);
+        check(clear.exact() && clear.count == 8 && clear.compare(lag) < 0 && clear.compare(lead) < 0,
+                "prefer aligned dialogue over translated alternatives");
+        check(lag.count == 7 && Math.abs(lag.shift + 2200) <= 20, "skip credits and missing line, correct late captions");
+        check(lead.count == 8 && lead.shift == 3500, "delay captions that run early");
+        check(SubtitleTimeline.match(java.util.Collections.emptyList(), early).count == 0
+                && SubtitleTimeline.match(first.subList(0, 2), early).count == 0,
+                "no embedded timeline or insufficient evidence leaves online timings alone");
+        SidecarSubtitle translated = SidecarSubtitle.parse(
+                "1\n00:00:08,100 --> 00:00:09,700\nA\n\n2\n00:00:10,800 --> 00:00:12,400\nB\n\n"
+                + "3\n00:00:16,600 --> 00:00:18,200\nC\n\n4\n00:00:18,800 --> 00:00:20,400\nD\n");
+        SubtitleTimeline.Match adjust = SubtitleTimeline.match(first.subList(0, 4), translated.timeline());
+        check(adjust.shift == -3000 && translated.cuesAt(5200, adjust.shift).size() == 1
+                && translated.cuesAt(5200, 0).isEmpty(), "correct direction at playback without mutating file times");
+        check(SubtitleTimeline.match(first, Arrays.asList(new SubtitleTimeline.Point(5100, 5500),
+                new SubtitleTimeline.Point(8000, 13000), new SubtitleTimeline.Point(15800, 25000),
+                new SubtitleTimeline.Point(36000, 36500))).count == 0, "unrelated cut never gets a speculative offset");
+        System.out.println("PASS embedded subtitle anchors, online ranking, signed offset and fallback");
     }
 
     private static void checkBilingualRendering() {
