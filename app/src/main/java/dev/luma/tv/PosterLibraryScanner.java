@@ -130,7 +130,13 @@ final class PosterLibraryScanner {
                 checkCancelled.run();
                 if (!current.pageIds.add(file.id)) continue;
                 added = true;
-                if (PosterLibraryPath.localArtifact(root.mode, file.name, file.directory ? 0 : file.size)) continue;
+                if (PosterLibraryPath.localArtifact(root.mode, file.name, file.directory ? 0 : file.size)) {
+                    if (!file.directory) {
+                        String parent = PosterDirectories.LOCAL_MEDIASTORE_ALL.equals(folder.id) ? file.scanParent : folder.path;
+                        current.clips.defer(parent, parent, false, file.name, null);
+                    }
+                    continue;
+                }
                 if (file.directory) {
                     String hint = seriesHint(file.name, current.hint);
                     String path = PosterLibraryPath.append(folder.path, file.name);

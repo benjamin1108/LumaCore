@@ -353,7 +353,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
             tvClock.setText(new SimpleDateFormat("HH:mm", Locale.getDefault()).format(new Date()));
         }
         if (tvNetStatus != null) {
-            tvNetStatus.setText(isNetworkConnected() ? "已连接" : "离线");
+            tvNetStatus.setText(isNetworkConnected() ? "网络已连接" : "网络离线");
         }
     }
 
@@ -370,6 +370,10 @@ public final class MainActivity extends Activity implements CastSession.Listener
 
     private void renderActiveTab(boolean requestInitialFocus) {
         renderActiveTab(requestInitialFocus, null);
+    }
+
+    void refreshCloudSources() {
+        if (foreground && activeTab == TAB_LIBRARY) refreshActiveTab();
     }
 
     private void refreshActiveTab() {
@@ -1191,6 +1195,7 @@ public final class MainActivity extends Activity implements CastSession.Listener
         if ((CoreBridge.DRIVE_XUNLEI.equals(drive) || CoreBridge.DRIVE_QUARK.equals(drive))
                 && !DiscPlayback.isDisc(base.getData())) {
             base.putExtra("driveId", drive);
+            int loginCheck = CloudLogin.generation(drive);
             LumaTheme.toast(this, "正在准备播放…");
             LumaApp.runIo(() -> {
                 try {
@@ -1223,8 +1228,9 @@ public final class MainActivity extends Activity implements CastSession.Listener
                 } catch (Exception e) {
                     LumaApp.runMain(() -> {
                         if (generation == historyLaunchGeneration && foreground && !isFinishing()
-                                && !CloudLogin.playbackFailed(this, drive, e))
-                            TvNotice.show(this, "网盘未提供当前文件的播放地址，请检查来源或同步片库");
+                                && !CloudLogin.requestFailed(drive, loginCheck, e))
+                            TvNotice.show(this, CloudLogin.failureMessage(e,
+                                    "网盘未提供当前文件的播放地址，请检查来源或同步片库"));
                     });
                 }
             });

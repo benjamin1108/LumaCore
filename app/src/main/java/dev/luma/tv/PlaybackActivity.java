@@ -1359,6 +1359,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
     private void resolveAndStartCloudEpisode() {
         final int gen = mediaSessionGen.get();
         final String drive = driveId, id = fileId, space = fileSpace, variant = activeVariantLabel;
+        final int loginCheck = CloudLogin.generation(drive);
         showLoadingOverlay("正在解析原画高速直链…");
         LumaApp.runIo(() -> {
             try {
@@ -1387,10 +1388,10 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                 if (gen != mediaSessionGen.get()) return;
                 LumaApp.runMain(() -> {
                     if (gen != mediaSessionGen.get()) return;
-                    if (CloudLogin.playbackFailed(this, drive, e)) {
+                    if (CloudLogin.requestFailed(drive, loginCheck, e)) {
                         showPlaybackError("网盘登录已失效，重新登录后请重试播放");
                     } else {
-                        showPlaybackError("无法取得云盘播放地址，请检查网络连接和文件权限");
+                        showPlaybackError(CloudLogin.failureMessage(e, "无法取得云盘播放地址，请检查网络连接和文件权限"));
                     }
                 });
             }

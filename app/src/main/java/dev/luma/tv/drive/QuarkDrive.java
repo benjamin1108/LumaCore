@@ -303,8 +303,9 @@ public final class QuarkDrive {
                 .build();
 
         try (Response res = HTTP.newCall(req).execute()) {
+            Page result = parsePage(readDriveReply(res, "夸克目录读取失败"), page);
             updateSessionCookiesIfChanged(context, session, res.headers("Set-Cookie"));
-            return parsePage(readDriveReply(res, "夸克目录读取失败"), page);
+            return result;
         }
     }
 
@@ -335,13 +336,20 @@ public final class QuarkDrive {
     }
 
     static JSONObject readDriveReply(Response response, String error) throws IOException {
+        return readDriveReply(response, error, false);
+    }
+
+    static JSONObject readDriveReply(Response response, String error, boolean singleFile) throws IOException {
         int http = response.code();
-        if (http == 401 || http == 403) throw new AuthExpiredException("夸克登录状态已失效，请重新扫码。");
+        if (http == 401 || (http == 403 && !singleFile))
+            throw new AuthExpiredException("夸克登录状态已失效，请重新扫码。");
+        if (!response.isSuccessful() && http != 403) throw new IOException(error + "（HTTP " + http + "）。");
         JSONObject json = parseJson(response.body() == null ? "" : response.body().string());
-        if (!response.isSuccessful() || json == null) throw new IOException(error + "（HTTP " + http + "）。");
-        if (json.optInt("status") == 401 || json.optInt("code") == 31001) {
+        if (json != null && (json.optInt("status") == 401 || json.optInt("code") == 31001)) {
             throw new AuthExpiredException("夸克登录状态已失效，请重新扫码。");
         }
+        if (http == 403) throw new IOException("当前账号没有此影片的访问权限（HTTP 403）。");
+        if (json == null) throw new IOException(error + "（HTTP " + http + "）。");
         if (json.optInt("code", -1) != 0) throw new IOException(json.optString("message", error));
         return json;
     }
@@ -367,8 +375,8 @@ public final class QuarkDrive {
                 .build();
 
         try (Response res = HTTP.newCall(req).execute()) {
+            JSONObject json = readDriveReply(res, "无法获取夸克影片直链", true);
             updateSessionCookiesIfChanged(context, session, res.headers("Set-Cookie"));
-            JSONObject json = readDriveReply(res, "无法获取夸克影片直链");
             JSONArray data = json.optJSONArray("data");
             JSONObject file = data == null ? null : data.optJSONObject(0);
             if (file == null || file.optBoolean("trashed") || file.optInt("trashed") == 1) {

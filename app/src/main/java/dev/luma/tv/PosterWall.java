@@ -891,6 +891,7 @@ final class PosterWall {
         resolvingPlay = true;
         int request = ++playTicket;
         PosterLibrary.Item item = selectedFile();
+        int loginCheck = CloudLogin.generation(item.mode);
         JSONObject work = detail.meta;
         boolean series = detail.matchedSeries();
         TvNotice.show(activity, "正在打开影片…");
@@ -913,8 +914,8 @@ final class PosterWall {
                     if (request != playTicket) return;
                     resolvingPlay = false;
                     if (closed || !observing) return;
-                    if (!CloudLogin.playbackFailed(activity, item.mode, e))
-                        TvNotice.show(activity, "无法打开文件，请检查来源连接或文件权限");
+                    if (!CloudLogin.requestFailed(item.mode, loginCheck, e))
+                        TvNotice.show(activity, CloudLogin.failureMessage(e, "无法打开文件，请检查来源连接或文件权限"));
                 });
             }
         });

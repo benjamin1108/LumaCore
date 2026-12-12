@@ -81,15 +81,30 @@ public final class XunleiCatalog {
         }
     }
 
-    /** HTTP status only. The error never carries the request address or the response body. */
+    /** Only retain the status and known remediation. Never pass through provider text or URLs. */
     public static final class HttpFailure extends IOException {
         public final int status;
+        public final boolean spaceTokenRequired;
 
-        private HttpFailure(int status) {
-            super(status == 401 ? "网盘需要重新授权（HTTP 401）。"
+        private HttpFailure(int status, boolean spaceTokenRequired) {
+            super(spaceTokenRequired ? "此文件需要迅雷空间单独授权。请切换版本，或在迅雷中移至普通目录后同步。"
+                    : status == 401 ? "网盘需要重新授权（HTTP 401）。"
                     : status == 403 ? "当前账号没有此目录或影片的访问权限（HTTP 403）。"
                     : "网盘请求失败（HTTP " + status + "）。");
             this.status = status;
+            this.spaceTokenRequired = spaceTokenRequired;
+        }
+
+        static HttpFailure from(Response response) {
+            if (response.code() == 400 && response.body() != null) {
+                try (ResponseBody peek = response.peekBody(16 * 1024)) {
+                    if ("space_token_required".equals(new JSONObject(peek.string()).optString("error")))
+                        return new HttpFailure(400, true);
+                } catch (IOException | JSONException ignored) {
+                    // An unreadable error body still has a usable HTTP status.
+                }
+            }
+            return new HttpFailure(response.code(), false);
         }
     }
 
@@ -217,13 +232,12 @@ public final class XunleiCatalog {
         try {
             response = client.newCall(request).execute();
         } catch (XunleiAuth.LoginExpired expired) {
-            throw new HttpFailure(401);
+            throw new HttpFailure(401, false);
         } catch (IOException e) {
             throw new IOException("无法连接网盘目录服务。", e);
         }
         try (Response closed = response) {
-            int code = closed.code();
-            if (!closed.isSuccessful()) throw new HttpFailure(code);
+            if (!closed.isSuccessful()) throw HttpFailure.from(closed);
             ResponseBody body = closed.body();
             if (body == null) throw new IOException("网盘返回了空响应。");
             String json;

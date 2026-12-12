@@ -21,7 +21,8 @@ final class PosterClipFilter<T> {
         if (numbers == null) { numbers = new LinkedHashMap<>(); groups.put(group, numbers); }
         List<T> copies = numbers.get(number);
         if (copies == null) { copies = new ArrayList<>(); numbers.put(number, copies); }
-        copies.add(item);
+        // A tiny local file can complete a numbered sequence without being playable itself.
+        if (item != null) copies.add(item);
         return true;
     }
 

@@ -17,6 +17,7 @@ final class CloudLogin {
         private final Set<String> expired = new LinkedHashSet<>();
         boolean needsLogin(String mode) { return expired.contains(mode); }
         private final Set<String> pending = new LinkedHashSet<>();
+        private final Set<String> requested = new LinkedHashSet<>();
         private final Set<String> prompted = new LinkedHashSet<>();
         private volatile int xunlei, quark;
 
@@ -27,6 +28,7 @@ final class CloudLogin {
             xunlei++;
             quark++;
             pending.clear();
+            requested.clear();
             prompted.clear();
         }
         void connected(String mode) {
@@ -37,17 +39,23 @@ final class CloudLogin {
         void clear(String mode) {
             expired.remove(mode);
             pending.remove(mode);
+            requested.remove(mode);
             prompted.remove(mode);
         }
         void reject(String mode, int check, boolean userAction) {
             if (generation(mode) != check) return;
             expired.add(mode);
-            if (userAction || !prompted.contains(mode)) pending.add(mode);
+            if (userAction) requested.add(mode);
+            else if (!prompted.contains(mode)) pending.add(mode);
         }
         String take() {
-            if (pending.isEmpty()) return null;
-            String mode = pending.iterator().next();
+            return take(false);
+        }
+        String take(boolean playing) {
+            if (requested.isEmpty() && (playing || pending.isEmpty())) return null;
+            String mode = (requested.isEmpty() ? pending : requested).iterator().next();
             pending.remove(mode);
+            requested.remove(mode);
             prompted.add(mode);
             return mode;
         }
@@ -55,7 +63,8 @@ final class CloudLogin {
 
     private static final State state = new State();
     private static WeakReference<Activity> host = new WeakReference<>(null);
-    private static boolean showing;
+    private static String showing;
+    private static boolean openingLogin;
     private static final ViewTreeObserver.OnWindowFocusChangeListener focus = focused -> {
         if (focused) LumaApp.MAIN.post(CloudLogin::present);
     };
@@ -74,7 +83,20 @@ final class CloudLogin {
         return false;
     }
 
-    static void foreground() { state.foreground(); }
+    static String failureMessage(Throwable failure, String fallback) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (cause instanceof XunleiCatalog.HttpFailure) {
+                XunleiCatalog.HttpFailure http = (XunleiCatalog.HttpFailure) cause;
+                if (http.spaceTokenRequired || http.status == 403) return http.getMessage();
+            }
+        }
+        return fallback;
+    }
+
+    static void foreground() {
+        state.foreground();
+        if (showing != null) state.prompted.add(showing);
+    }
     static int generation(String mode) { return state.generation(mode); }
     static boolean needsLogin(String mode) { return state.needsLogin(mode); }
     static void connected(String mode) { state.connected(mode); }
@@ -85,14 +107,18 @@ final class CloudLogin {
         if (!cloud(mode)) return;
         LumaApp.runMain(() -> {
             if (check != generation(mode)) return;
+            boolean before = needsLogin(mode);
             if (authenticated) state.clear(mode);
             else state.reject(mode, check, false);
+            if (before != needsLogin(mode)) refreshSources();
             present();
         });
     }
 
     static void resumed(Activity activity) {
-        if (!(activity instanceof MainActivity || activity instanceof BrowserActivity)) return;
+        if (!(activity instanceof MainActivity || activity instanceof BrowserActivity
+                || activity instanceof PlaybackActivity)) return;
+        openingLogin = false;
         host = new WeakReference<>(activity);
         activity.getWindow().getDecorView().getViewTreeObserver().addOnWindowFocusChangeListener(focus);
         LumaApp.MAIN.post(CloudLogin::present);
@@ -105,11 +131,20 @@ final class CloudLogin {
         host.clear();
     }
 
-    static boolean playbackFailed(Activity activity, String mode, Throwable failure) {
+    private static void refreshSources() {
+        Activity current = host.get();
+        if (current instanceof MainActivity) ((MainActivity) current).refreshCloudSources();
+    }
+
+    // The generation must be captured when the user starts the request. An older
+    // error may arrive after signing in again, even for the same library scope.
+    static boolean requestFailed(String mode, int check, Throwable failure) {
         if (!cloud(mode) || !expired(failure)) return false;
-        state.reject(mode, generation(mode), true);
-        if (activity instanceof PlaybackActivity && activity.hasWindowFocus()) show(activity);
-        else present();
+        if (generation(mode) != check || mode.equals(showing)) return true;
+        boolean before = needsLogin(mode);
+        state.reject(mode, check, true);
+        if (!before) refreshSources();
+        present();
         return true;
     }
 
@@ -119,26 +154,29 @@ final class CloudLogin {
     }
 
     private static void show(Activity activity) {
-        if (showing || activity.isFinishing() || activity.isDestroyed()) return;
-        String mode = state.take();
+        if (showing != null || openingLogin || activity.isFinishing() || activity.isDestroyed()) return;
+        String mode = state.take(activity instanceof PlaybackActivity);
         if (mode == null) return;
         String drive = CoreBridge.DRIVE_XUNLEI.equals(mode) ? "迅雷云盘" : "夸克网盘";
-        showing = true;
+        showing = mode;
         TvDialogs.showOptions(activity, drive, "登录已失效，请重新扫码登录",
                 Arrays.asList("重新登录" + drive, "稍后再说"), TvDialogs.NO_SELECTION,
                 index -> {
                     if (index == 0) authorize(activity, mode);
                 }, () -> {
-                    showing = false;
+                    showing = null;
                     LumaApp.MAIN.post(CloudLogin::present);
                 });
     }
 
     static void authorize(Activity activity, String mode) {
-        activity.startActivity(new Intent(activity, AuthActivity.class)
+        Intent intent = new Intent(activity, AuthActivity.class)
                 .putExtra(AuthActivity.EXTRA_DRIVE, mode)
                 .putExtra(AuthActivity.EXTRA_OPEN_ON_SUCCESS, false)
-                .putExtra(AuthActivity.EXTRA_REAUTHORIZE, true));
+                .putExtra(AuthActivity.EXTRA_REAUTHORIZE, true);
+        openingLogin = true;
+        if (activity instanceof BrowserActivity) ((BrowserActivity) activity).authorizeDrive(mode, intent);
+        else activity.startActivity(intent);
     }
     private CloudLogin() {}
 }

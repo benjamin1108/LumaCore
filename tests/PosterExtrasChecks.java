@@ -44,6 +44,7 @@ final class PosterExtrasChecks {
         }
         scans();
         tinyFiles();
+        localDirectory(context);
         oldLibrary(context);
         numberedLibrary(context);
         streams(context);
@@ -114,6 +115,42 @@ final class PosterExtrasChecks {
                 "tiny local videos only, retain unknown sizes and cloud entries");
     }
 
+    private static void localDirectory(Context context) throws Exception {
+        java.io.File dir = new java.io.File(context.getDatabasePath("poster-library.db").getParentFile(), "storage");
+        check(dir.mkdir(), "create isolated storage fixture");
+        String[] names = {"Feature.2024.mkv", "._Feature.2024.mkv", "Feature.2024.zh.srt",
+                "Feature.2024.4K.mkv", "Feature.2024.1080p.mkv", "Unknown.mp4", "Tiny.iso"};
+        long[] sizes = {1024, 8192, 40, 4097, 4096, 0, 1024};
+        for (int i = 0; i < names.length; i++) {
+            try (java.io.RandomAccessFile f = new java.io.RandomAccessFile(new java.io.File(dir, names[i]), "rw")) {
+                f.setLength(sizes[i]);
+            }
+        }
+        PosterDirectories source = new PosterDirectories(context, CoreBridge.DRIVE_LOCAL);
+        PosterLibrary.Folder root = new PosterLibrary.Folder("local", "local", dir.getPath(), "storage");
+        Set<String> expected = new HashSet<>(Arrays.asList(names[2], names[3], names[5]));
+        for (int pass = 0; pass < 2; pass++) {
+            Set<String> browser = new HashSet<>();
+            for (FolderMediaHelper.SiblingItem f : source.read(root.id, "", 1, null).entries) browser.add(f.name);
+            check(browser.equals(expected), "actual directory hides tiny video, keeps subtitle and unknown size");
+            CancellationSignal signal = new CancellationSignal();
+            List<PosterLibrary.Item> scanned = PosterLibraryScanner.collect(root, "", (id, cursor, n) ->
+                    source.read(id, cursor, n, signal), signal::throwIfCanceled, (dirs, videos) -> {});
+            Set<String> found = new HashSet<>();
+            for (PosterLibrary.Item f : scanned) found.add(f.name);
+            check(found.equals(expected), "real scan and directory agree");
+            Object token = PosterLibrary.begin(root);
+            try { PosterLibrary.replace(context, root, token, scanned, signal); }
+            finally { PosterLibrary.end(root, token); }
+            check(PosterLibrary.countVideos(context, root) == 2, "rescan counts only real and unknown-size videos");
+        }
+        for (int i = 0; i < names.length; i++) {
+            java.io.File file = new java.io.File(dir, names[i]);
+            check(file.exists() && file.length() == sizes[i], "filter never changes original files");
+        }
+        PosterLibrary.removeFolder(context, root);
+    }
+
     private static void numberedLibrary(Context context) throws Exception {
         PosterLibrary.Folder root = new PosterLibrary.Folder("local","local","/clip-fixture","Collection");
         List<PosterLibrary.Item> delivered = new ArrayList<>();
@@ -127,7 +164,10 @@ final class PosterExtrasChecks {
             return page(file(three,false,7),file(two,false,3),file("IMG_0001.MOV",false,20),
                     file("【other.example】 (1).mp4",false,5),file("网络录像合集.mp4",false,75));
         }, null, ()->{}, (dirs,videos)->progress[0]=videos, delivered::addAll);
-        check(progress[0] == 4 && delivered.size() == 4, "cross-page evidence keeps camera, unknown and isolated file");
+        check(progress[0] == 4 && delivered.size() == 4, "tiny middle segment still completes cross-page clip group");
+        for (PosterLibrary.Item item : delivered) {
+            check(!item.name.contains("clips.example"), "no neighbor of a filtered tiny segment reappears");
+        }
 
         // Simulate the previous release's indexed siblings before its next scan.
         List<PosterLibrary.Item> legacy = new ArrayList<>();
@@ -137,6 +177,10 @@ final class PosterExtrasChecks {
         Object ticket = PosterLibrary.begin(root);
         try { PosterLibrary.replace(context,root,ticket,legacy,new CancellationSignal()); }
         finally { PosterLibrary.end(root,ticket); }
+        try (SQLiteDatabase db = SQLiteDatabase.openDatabase(context.getDatabasePath("poster-library.db").getPath(),
+                null, SQLiteDatabase.OPEN_READWRITE)) {
+            db.execSQL("UPDATE files SET size=1024 WHERE file=?", new Object[]{legacy.get(1).storageKey});
+        }
         List<String> visible = new ArrayList<>();
         for (PosterLibrary.Item item : PosterLibrary.videos(context)) if (root.id.equals(item.folderId)) visible.add(item.name);
         check(visible.equals(Collections.singletonList("1917.mkv")), "previously indexed stamped collection hidden immediately");

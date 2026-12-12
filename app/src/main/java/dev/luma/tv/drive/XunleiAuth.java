@@ -501,6 +501,38 @@ public final class XunleiAuth {
         LoginExpired() { super("迅雷登录已失效，请重新扫码登录。"); }
     }
 
+    interface SessionReader { Session load(); }
+    interface TokenExchange { Session refresh(Session current) throws IOException; }
+
+    // Scans, artwork and playback use separate clients but share one rotating refresh token.
+    static Session refreshOnce(Session rejected, SessionReader store, TokenExchange exchange) throws IOException {
+        synchronized (REFRESH_LOCK) {
+            Session latest = store.load();
+            if (latest == null || !latest.libraryScope.equals(rejected.libraryScope))
+                throw new IOException("迅雷账号已切换，请重新打开目录");
+            if (!sameTokens(latest, rejected)) return latest;
+            try {
+                return exchange.refresh(latest);
+            } catch (LoginExpired expired) {
+                // A QR login may complete while the old token exchange is in flight.
+                Session now = store.load();
+                if (now == null || !now.libraryScope.equals(latest.libraryScope))
+                    throw new IOException("迅雷账号已切换，请重新打开目录");
+                if (!sameTokens(now, latest)) return now;
+                throw expired;
+            }
+        }
+    }
+
+    private static boolean sameTokens(Session left, Session right) {
+        return left.accessToken.equals(right.accessToken) && left.refreshToken.equals(right.refreshToken);
+    }
+
+    static boolean requiresRefresh(int status, int code, String error) {
+        if (status >= 500 || status == 429 || status == 403 || "space_token_required".equals(error)) return false;
+        return status == 401 || code == 4122 || code == 4121 || code == 10 || code == 16;
+    }
+
     private static Session refreshAccessToken(Context context, Session current) throws IOException {
         if (current.refreshToken.isEmpty()) throw new LoginExpired();
         JSONObject body = new JSONObject();
@@ -528,7 +560,7 @@ public final class XunleiAuth {
         if (latest == null || !latest.libraryScope.equals(previous.libraryScope)) {
             throw new IOException("迅雷网盘账号已切换，请重新打开目录");
         }
-        if (!latest.accessToken.equals(previous.accessToken)) return latest;
+        if (!sameTokens(latest, previous)) return latest;
         saveSession(context, updated);
         return updated;
     }
@@ -633,10 +665,6 @@ public final class XunleiAuth {
             this.session = initial;
         }
 
-        private synchronized Session currentSession() {
-            return session;
-        }
-
         private synchronized Session ensureCaptcha(String action) {
             if (!session.captchaToken.isEmpty()) return session;
             return refreshCaptcha(action);
@@ -652,16 +680,9 @@ public final class XunleiAuth {
         }
 
         private synchronized Session refreshToken(Session rejected) throws IOException {
-            // Catalog, artwork and playback use different clients. Do not exchange
-            // a rotating refresh token twice, or use another account's session.
-            synchronized (REFRESH_LOCK) {
-                Session latest = loadSession(appContext);
-                if (latest == null) throw new LoginExpired();
-                if (!latest.libraryScope.equals(rejected.libraryScope)) throw new IOException("迅雷账号已切换");
-                session = latest.accessToken.equals(rejected.accessToken)
-                        ? refreshAccessToken(appContext, latest) : latest;
-                return session;
-            }
+            session = refreshOnce(rejected, () -> loadSession(appContext),
+                    latest -> refreshAccessToken(appContext, latest));
+            return session;
         }
 
         @Override
@@ -673,8 +694,10 @@ public final class XunleiAuth {
             Response response = chain.proceed(decorate(original, active));
             if (response.isSuccessful()) return response;
 
+            boolean refreshed = false;
             for (int attempt = 0; attempt < 2; attempt++) {
                 int httpCode = response.code();
+                if (httpCode >= 500 || httpCode == 429) break;
                 JSONObject errJson = null;
                 try {
                     ResponseBody peek = response.peekBody(65536);
@@ -691,7 +714,8 @@ public final class XunleiAuth {
                     if (response.isSuccessful()) return response;
                     continue;
                 }
-                if (httpCode == 401 || errCode == 4122 || errCode == 4121 || errCode == 10 || errCode == 16) {
+                if (!refreshed && requiresRefresh(httpCode, errCode, errName)) {
+                    refreshed = true;
                     response.close();
                     // An unreachable refresh service is not a rejected login.
                     active = refreshToken(active);

@@ -31,12 +31,16 @@ public final class QuarkFolderChecks {
     }
 
     static void reply(int http, String body, Class<?> expected, String scenario) throws Exception {
+        reply(http, body, expected, scenario, false);
+    }
+
+    static void reply(int http, String body, Class<?> expected, String scenario, boolean singleFile) throws Exception {
         try (Response response = new Response.Builder()
                 .request(new Request.Builder().url("https://fixture.invalid").build())
                 .code(http).message("fixture").protocol(Protocol.HTTP_1_1)
                 .body(ResponseBody.create(MediaType.get("application/json"), body)).build()) {
             try {
-                QuarkDrive.readDriveReply(response, "test");
+                QuarkDrive.readDriveReply(response, "test", singleFile);
                 check(expected == null, scenario);
             } catch (IOException e) {
                 check(expected != null && expected == e.getClass(), scenario);
@@ -80,6 +84,9 @@ public final class QuarkFolderChecks {
                 "temporary service failure and space errors do not expire login");
         reply(401, "", QuarkDrive.AuthExpiredException.class, "HTTP session expired");
         reply(403, "", QuarkDrive.AuthExpiredException.class, "HTTP unauthorized");
+        reply(403, "", IOException.class, "a denied file does not expire Quark", true);
+        reply(403, "{\"code\":31001}", QuarkDrive.AuthExpiredException.class, "explicit expiry on download", true);
+        reply(503, "{\"code\":31001}", IOException.class, "provider outage cannot expire Quark", true);
         reply(200, "{\"code\":31001}", QuarkDrive.AuthExpiredException.class, "JSON session expired");
         reply(200, "{\"code\":7,\"status\":401}", QuarkDrive.AuthExpiredException.class, "JSON unauthorized");
         reply(503, "", IOException.class, "service temporarily unavailable");

@@ -27,7 +27,6 @@ import android.widget.TextView;
 import androidx.annotation.NonNull;
 import androidx.recyclerview.widget.LinearLayoutManager;
 import androidx.recyclerview.widget.RecyclerView;
-import dev.luma.tv.drive.QuarkDrive;
 import dev.luma.tv.drive.XunleiAuth;
 import dev.luma.tv.drive.XunleiCatalog;
 import dev.luma.tv.ui.AuroraBackdropView;
@@ -727,6 +726,7 @@ public final class BrowserActivity extends Activity {
 
         final CancellationSignal request = directoryRequest;
         final int gen = loadGen;
+        final int loginCheck = CloudLogin.generation(mode);
         final String folderId = currentFolderId;
         LumaApp.runIo(() -> {
             try {
@@ -750,9 +750,8 @@ public final class BrowserActivity extends Activity {
             } catch (Exception e) {
                 LumaApp.runMain(() -> {
                     if (gen != loadGen || isFinishing() || isDestroyed()) return;
-                    if (e instanceof QuarkDrive.AuthExpiredException || e instanceof PosterDirectories.XunleiUnauthedException
-                            || (e instanceof XunleiCatalog.HttpFailure && ((XunleiCatalog.HttpFailure) e).status == 401)) {
-                        handleAuthExpired(mode, e.getMessage());
+                    if (CloudLogin.requestFailed(mode, loginCheck, e)) {
+                        if (visibleItems.isEmpty()) showLoadError("登录已失效，点击顶部「刷新」可重新连接。");
                     } else if (visibleItems.isEmpty()) {
                         showLoadError(e.getMessage());
                     } else {
@@ -871,13 +870,9 @@ public final class BrowserActivity extends Activity {
         });
     }
 
-    private void handleAuthExpired(String driveId, String msg) {
-        LumaTheme.toast(this, TextUtils.isEmpty(msg) ? "网盘授权已失效，请重新扫码" : msg);
-        Intent i = new Intent(this, AuthActivity.class);
-        i.putExtra(AuthActivity.EXTRA_DRIVE, driveId);
-        i.putExtra(AuthActivity.EXTRA_OPEN_ON_SUCCESS, false);
-        i.putExtra(AuthActivity.EXTRA_REAUTHORIZE, true);
-        startActivityForResult(i, REQ_REAUTH);
+    void authorizeDrive(String driveId, Intent intent) {
+        if (mode.equals(driveId)) startActivityForResult(intent, REQ_REAUTH);
+        else startActivity(intent);
     }
 
     private void showLoadError(String msg) {
@@ -1032,6 +1027,7 @@ public final class BrowserActivity extends Activity {
         if (!MODE_LOCAL.equals(mode)) LumaTheme.toast(this, "正在准备播放…");
         final long startPos = resumeMs;
         final int request = ++mediaRequest;
+        final int loginCheck = CloudLogin.generation(mode);
         LumaApp.runIo(() -> {
             try {
                 Intent play = PosterLibrary.buildPlayIntent(this, mode,
@@ -1048,20 +1044,11 @@ public final class BrowserActivity extends Activity {
                             java.util.Arrays.asList("扫描此目录并播放", "返回目录"), TvDialogs.NO_SELECTION,
                             choice -> { if (choice == 0) startLibraryScan(item.id, startPos); });
                 });
-            } catch (QuarkDrive.AuthExpiredException e) {
-                LumaApp.runMain(() -> {
-                    if (request == mediaRequest) handleAuthExpired(MODE_QUARK, e.getMessage());
-                });
-            } catch (XunleiCatalog.HttpFailure e) {
-                LumaApp.runMain(() -> {
-                    if (request != mediaRequest) return;
-                    if (e.status == 401) handleAuthExpired(MODE_XUNLEI, e.getMessage());
-                    else LumaTheme.toast(this, e.getMessage());
-                });
             } catch (Exception e) {
                 LumaApp.runMain(() -> {
-                    if (request == mediaRequest) LumaTheme.toast(
-                            this, e.getMessage() == null ? "无法打开影片" : e.getMessage());
+                    if (request == mediaRequest && !CloudLogin.requestFailed(mode, loginCheck, e))
+                        LumaTheme.toast(this, CloudLogin.failureMessage(e,
+                                e.getMessage() == null ? "无法打开影片" : e.getMessage()));
                 });
             }
         });
@@ -1070,11 +1057,12 @@ public final class BrowserActivity extends Activity {
     private void promptXunleiVariants(DirItem item) {
         if (!MODE_XUNLEI.equals(mode)) return;
         final int request = ++mediaRequest;
+        final int loginCheck = CloudLogin.generation(mode);
         LumaTheme.toast(this, "正在读取可用版本…");
         LumaApp.runIo(() -> {
             try {
                 XunleiCatalog catalog = XunleiAuth.restoreCatalog(getApplicationContext());
-                if (catalog == null) throw new IOException("迅雷未登录");
+                if (catalog == null) throw new PosterDirectories.XunleiUnauthedException("迅雷未登录");
                 List<XunleiCatalog.Variant> variants = catalog.variants(item.id, item.space);
                 LumaApp.runMain(() -> {
                     if (request != mediaRequest || isFinishing() || isDestroyed()) return;
@@ -1091,8 +1079,9 @@ public final class BrowserActivity extends Activity {
                 });
             } catch (Exception e) {
                 LumaApp.runMain(() -> {
-                    if (request == mediaRequest) LumaTheme.toast(
-                            this, e.getMessage() == null ? "获取版本失败" : e.getMessage());
+                    if (request == mediaRequest && !CloudLogin.requestFailed(mode, loginCheck, e))
+                        LumaTheme.toast(this, CloudLogin.failureMessage(e,
+                                e.getMessage() == null ? "获取版本失败" : e.getMessage()));
                 });
             }
         });

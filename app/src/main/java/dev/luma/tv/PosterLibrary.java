@@ -256,11 +256,14 @@ final class PosterLibrary extends SQLiteOpenHelper {
                 Folder f = new Folder(c.getString(0), c.getString(1), c.getString(2), c.getString(3), "", false, c.getString(13));
                 PosterLibraryPath location = locations.get(f.path);
                 if (location == null) { location = new PosterLibraryPath(f.path); locations.put(f.path, location); }
-                if (PosterLibraryPath.localArtifact(f.mode, c.getString(5), c.getLong(8))
-                        || !location.accepts(c.getString(5), c.getInt(12) > 0)
+                if (!location.accepts(c.getString(5), c.getInt(12) > 0)
                         || PosterLibraryPath.iso(c.getString(5)) && c.getString(14).isEmpty()) continue;
                 FolderMediaHelper.SiblingItem sibling = new FolderMediaHelper.SiblingItem(
                         c.getString(4), c.getString(5), c.getString(6), c.getString(7), false, c.getLong(8), "", "", c.getLong(15));
+                if (PosterLibraryPath.localArtifact(f.mode, sibling.name, sibling.size)) {
+                    deferClip(context, clips, f, sibling, c.getInt(12) > 0, null);
+                    continue;
+                }
                 MediaTitleParser.Info info = MediaTitleParser.parse(sibling.name);
                 if (c.getInt(12) > 0 && info.episodeBadge.isEmpty()) {
                     info = PosterLibraryScanner.episodeInfo(info, c.getString(9), c.getString(10),
@@ -695,7 +698,6 @@ final class PosterLibrary extends SQLiteOpenHelper {
                 new String[]{item.mode, item.scope, item.folderId})) {
             while (c.moveToNext()) {
                 String name = c.getString(1);
-                if (PosterLibraryPath.localArtifact(item.mode, name, c.getLong(4))) continue;
                 String path = c.getString(9);
                 if (path.isEmpty()) path = PosterLibraryPath.folder(item.mode, item.folderId, c.getString(10));
                 PosterLibraryPath location = locations.get(path);
@@ -703,6 +705,13 @@ final class PosterLibrary extends SQLiteOpenHelper {
                 if (!location.accepts(name, c.getInt(8) > 0) || PosterLibraryPath.iso(name) || !c.getString(11).isEmpty()) continue;
                 FolderMediaHelper.SiblingItem file = new FolderMediaHelper.SiblingItem(c.getString(0), name,
                         c.getString(2), c.getString(3), false, c.getLong(4));
+                if (PosterLibraryPath.localArtifact(item.mode, name, file.size)) {
+                    if (clips != null) {
+                        Folder owner = new Folder(item.mode, item.scope, item.folderId, c.getString(10), "", false, path);
+                        deferClip(context, clips, owner, file, c.getInt(8) > 0, null);
+                    }
+                    continue;
+                }
                 if (FolderMediaHelper.isSubtitleFilename(name)) {
                     siblings.add(file);
                     continue;
