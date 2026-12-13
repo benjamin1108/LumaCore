@@ -117,13 +117,15 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         final String label;
         final String detail;
         final boolean selected;
+        final boolean supported;
 
-        EmbeddedTrackRef(TrackGroup group, int trackIndex, String label, String detail, boolean selected) {
+        EmbeddedTrackRef(TrackGroup group, int trackIndex, String label, String detail, boolean selected, boolean supported) {
             this.group = group;
             this.trackIndex = trackIndex;
             this.label = label;
             this.detail = detail;
             this.selected = selected;
+            this.supported = supported;
         }
     }
 
@@ -1244,6 +1246,16 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         }
         final ExoPlayer started = player;
         started.addAnalyticsListener(new AnalyticsListener() {
+            @Override
+            public void onAudioDecoderInitialized(EventTime time, String name, long initializedMs, long durationMs) {
+                if (player == started) android.util.Log.d("LumaAudio", "decoder=" + name);
+            }
+
+            @Override
+            public void onAudioPositionAdvancing(EventTime time, long startMs) {
+                if (player == started) android.util.Log.d("LumaAudio", "output=advancing");
+            }
+
             @Override
             public void onAudioTrackInitialized(EventTime time, AudioSink.AudioTrackConfig config) {
                 if (player != started) return;
@@ -2413,7 +2425,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             if (g.getType() != trackType) continue;
             TrackGroup mediaGroup = g.getMediaTrackGroup();
             for (int i = 0; i < g.length; i++) {
-                if (!g.isTrackSupported(i)) continue;
+                boolean supported = g.isTrackSupported(i);
+                if (!supported && trackType != C.TRACK_TYPE_AUDIO) continue;
                 Format fmt = g.getTrackFormat(i);
                 String label = !TextUtils.isEmpty(fmt.label) ? fmt.label : "";
                 String lang = !TextUtils.isEmpty(fmt.language) && !"und".equalsIgnoreCase(fmt.language)
@@ -2424,7 +2437,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
                     main = lang + " · " + label;
                 }
                 String detail = formatTrackDetail(fmt, trackType);
-                out.add(new EmbeddedTrackRef(mediaGroup, i, "内嵌 · " + main, detail, g.isTrackSelected(i)));
+                out.add(new EmbeddedTrackRef(mediaGroup, i, "内嵌 · " + main, detail, g.isTrackSelected(i), supported));
                 seq++;
             }
         }
@@ -2441,7 +2454,8 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
             else if (m.contains("ac3")) tags.add("AC3");
             else if (m.contains("dts")) tags.add("DTS");
             else if (m.contains("flac")) tags.add("FLAC");
-            else if (m.contains("aac")) tags.add("AAC");
+            else if (MimeTypes.AUDIO_AAC.equals(m) || m.contains("aac")) tags.add("AAC");
+            else if (trackType == C.TRACK_TYPE_AUDIO) tags.add(m.replaceFirst("^audio/", "").toUpperCase(Locale.ROOT));
             else if (m.contains("pgs")) tags.add("PGS");
             else if (m.contains("ssa") || m.contains("ass")) tags.add("ASS");
             else if (m.contains("subrip")) tags.add("SRT");
@@ -2458,6 +2472,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
 
     private void extractLiveTrackSpecs() {
         if (player == null) return;
+        liveAudioSpec = "";
         for (Tracks.Group g : player.getCurrentTracks().getGroups()) {
             if (!g.isSelected()) continue;
             for (int i = 0; i < g.length; i++) {
@@ -2832,15 +2847,25 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         return btn;
     }
 
+    private String audioStatus() {
+        if (player == null) return "正在读取音轨…";
+        String status = AudioTracks.status(player.getCurrentTracks());
+        return status.isEmpty() ? "已选择音轨" : status;
+    }
+
     private View buildDrawerAudio() {
-        addDrawerSectionLabel("AUDIO TRACKS · 多声道音轨切换");
+        addDrawerSectionLabel("AUDIO TRACKS · 音轨选择");
         List<EmbeddedTrackRef> audios = collectEmbeddedTracks(C.TRACK_TYPE_AUDIO);
         if (audios.isEmpty()) {
-            addDrawerInfoNote("当前流未检测到可切换的多音轨（或正在缓冲解析中）。");
+            addDrawerInfoNote(audioStatus());
             return null;
         }
         View focus = null;
         for (EmbeddedTrackRef a : audios) {
+            if (!a.supported && !a.selected) {
+                addDrawerInfoNote(a.label + (a.detail.isEmpty() ? "" : " · " + a.detail) + " · 当前设备不支持");
+                continue;
+            }
             TvFocusFrame r = createDrawerOptionRow(a.label, a.detail, a.selected, () -> {
                 if (player == null) return;
                 nativeAudioOverride = null;
@@ -3002,7 +3027,7 @@ public final class PlaybackActivity extends Activity implements CastSession.Play
         long bps = LumaPlayerFactory.currentBytesPerSecond();
         addDrawerInfoNote(
                 "视频规格：" + (liveVideoSpec.isEmpty() ? "解析中" : liveVideoSpec)
-                        + "\n音频规格：" + (liveAudioSpec.isEmpty() ? "立体声 / 直通" : liveAudioSpec)
+                        + "\n音频规格：" + (liveAudioSpec.isEmpty() ? audioStatus() : liveAudioSpec)
                         + "\n并行吞吐：" + CoreBridge.formatSpeed(bps)
                         + "\n原始文件：" + rawTitle);
         return focus;

@@ -38,6 +38,16 @@ final class AudioTrackChecks {
         Tracks.Group unavailable = new Tracks.Group(film, false, new int[]{C.FORMAT_UNSUPPORTED_TYPE}, new boolean[]{false});
         Tracks originalMix = new Tracks(Arrays.asList(selected, track("2", "eng", "Other", false, true)));
         Tracks failed = new Tracks(Arrays.asList(unavailable, track("2", "eng", "Other", true, true)));
+        Tracks unsupported = new Tracks(Arrays.asList(unavailable));
+        Format video = new Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H264).build();
+        Tracks videoOnly = new Tracks(Arrays.asList(new Tracks.Group(new TrackGroup("video", video), false,
+                new int[]{C.FORMAT_HANDLED}, new boolean[]{true})));
+        if (!AudioTracks.status(Tracks.EMPTY).equals("正在读取音轨…")
+                || !AudioTracks.status(videoOnly).equals("当前媒体未检测到音轨")
+                || !AudioTracks.status(unsupported).equals("当前设备不支持这些音轨")
+                || AudioTracks.choose(unsupported, null, "en") != null
+                || !AudioTracks.status(failed).isEmpty()) throw new AssertionError("Audio track availability");
+        System.out.println("PASS distinguish pending, video-only, unsupported and selected audio");
         if (!new TrackSelectionOverride(film, 0).equals(AudioTracks.selectedTrueHd(originalMix))
                 || AudioTracks.missingTrueHdDecoder(originalMix)
                 || AudioTracks.selectedTrueHd(failed) != null || !AudioTracks.missingTrueHdDecoder(failed)

@@ -21,6 +21,14 @@ final class AudioTracks {
         return forSpeed || trueHdPcm && MimeTypes.AUDIO_TRUEHD.equals(mime);
     }
 
+    /** Display unsupported audio without offering it as a playback choice. */
+    static String status(Tracks tracks) {
+        if (tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) return "";
+        if (tracks.isEmpty()) return "正在读取音轨…";
+        if (!tracks.containsType(C.TRACK_TYPE_AUDIO)) return "当前媒体未检测到音轨";
+        return tracks.isTypeSupported(C.TRACK_TYPE_AUDIO) ? "尚未选择音轨" : "当前设备不支持这些音轨";
+    }
+
     static TrackSelectionOverride selectedTrueHd(Tracks tracks) {
         for (Tracks.Group group : tracks.getGroups()) {
             if (group.getType() != C.TRACK_TYPE_AUDIO) continue;

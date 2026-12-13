@@ -65,8 +65,8 @@ public final class LumaPlayerFactory {
                 }
             });
         }
-        DefaultRenderersFactory renderers = pcmOnly || trueHdPcm
-                ? new DecodingRenderersFactory(context, pcmOnly, trueHdPcm) : new DefaultRenderersFactory(context);
+        // A TV with no passthrough or platform decoder also needs FFmpeg at normal speed.
+        DefaultRenderersFactory renderers = new DecodingRenderersFactory(context, pcmOnly, trueHdPcm);
         renderers.setEnableDecoderFallback(true);
         DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
                 .setBufferDurationsMs(15_000, 50_000, 1_500, 2_500)
@@ -106,6 +106,9 @@ public final class LumaPlayerFactory {
 
         @Override
         protected AudioSink buildAudioSink(Context context, boolean enableFloatOutput, boolean enableTrackSpeed) {
+            if (!forSpeed && !trueHdPcm) {
+                return super.buildAudioSink(context, enableFloatOutput, enableTrackSpeed);
+            }
             AudioSink pcm = new DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(false)
                     .setEnableAudioTrackPlaybackParams(false)
