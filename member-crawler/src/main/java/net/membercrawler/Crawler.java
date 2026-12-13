@@ -58,9 +58,15 @@ public final class Crawler {
     public static final class Page {
         public final List<Item> items;
         public final String nextPage;
+        public final List<String> tags;
 
         public Page(List<Item> items, String nextPage) {
+            this(items, nextPage, java.util.Collections.emptyList());
+        }
+
+        public Page(List<Item> items, String nextPage, List<String> tags) {
             this.items = copy(items);
+            this.tags = copy(tags);
             this.nextPage = nextPage == null ? null : required(nextPage, "nextPage");
         }
     }

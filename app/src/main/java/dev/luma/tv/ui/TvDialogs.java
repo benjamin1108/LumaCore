@@ -32,7 +32,7 @@ import okhttp3.HttpUrl;
  */
 public final class TvDialogs {
     public static final int NO_SELECTION = -1;
-    private enum InputKind { DEFAULT, STREAM, SUBTITLE_QUERY, SECRET }
+    private enum InputKind { DEFAULT, STREAM, SUBTITLE_QUERY, TITLE_QUERY, YEAR, SECRET }
 
     public interface OptionCallback {
         void onSelect(int index);
@@ -262,6 +262,16 @@ public final class TvDialogs {
                 "立即播放", callback, InputKind.STREAM);
     }
 
+    public static void editTitle(Activity activity, String query, DualInputCallback callback) {
+        showDualInput(activity, null, "中文输入", "输入片名或剧集名", query, null, null, false,
+                "完成", callback, InputKind.TITLE_QUERY);
+    }
+
+    public static void showYear(Activity activity, DualInputCallback callback) {
+        showDualInput(activity, null, "选择上映年份", "输入四位年份", "", null, null, false,
+                "确定", callback, InputKind.YEAR);
+    }
+
     public static void showSubtitleQuery(Activity activity, String initialQuery, DualInputCallback callback) {
         showDualInput(activity, null, "搜索在线字幕", "输入片名或剧集名", initialQuery,
                 null, null, false, "搜索", callback, InputKind.SUBTITLE_QUERY);
@@ -281,7 +291,8 @@ public final class TvDialogs {
         if (dialog.getWindow() != null) {
             dialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
                     | WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
+            dialog.getWindow().setSoftInputMode((kind == InputKind.TITLE_QUERY
+                    ? WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE : WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN)
                     | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         }
 
@@ -315,14 +326,20 @@ public final class TvDialogs {
                     | privateImeFlags);
             if (dialog.getWindow() != null) dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         }
+        boolean search = kind == InputKind.SUBTITLE_QUERY || kind == InputKind.TITLE_QUERY;
         if (kind == InputKind.STREAM) {
             input1.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
             input1.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_FORCE_ASCII);
-        } else if (kind == InputKind.SUBTITLE_QUERY) {
+        } else if (kind == InputKind.YEAR) {
+            input1.setInputType(InputType.TYPE_CLASS_NUMBER);
+            input1.setImeOptions(EditorInfo.IME_ACTION_DONE | privateImeFlags);
+            input1.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4)});
+        } else if (search) {
             input1.setInputType(InputType.TYPE_CLASS_TEXT);
-            input1.setImeOptions(EditorInfo.IME_ACTION_SEARCH | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-            input1.setSelectAllOnFocus(true);
+            input1.setImeOptions((kind == InputKind.TITLE_QUERY ? EditorInfo.IME_ACTION_DONE : EditorInfo.IME_ACTION_SEARCH)
+                    | privateImeFlags);
+            input1.setSelectAllOnFocus(kind != InputKind.TITLE_QUERY);
         }
         LinearLayout.LayoutParams ilp1 = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -351,6 +368,17 @@ public final class TvDialogs {
         actions.setClipChildren(false);
         actions.setClipToPadding(false);
 
+        if (kind == InputKind.TITLE_QUERY && !initialFirst.isEmpty()) {
+            TvFocusFrame clear = createModalButton(activity, t, "清空", false);
+            clear.setOnClickListener(v -> {
+                dialog.dismiss();
+                callback.onSubmit("", "");
+            });
+            LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, LumaTheme.px(activity, 68));
+            clearParams.rightMargin = LumaTheme.px(activity, 16);
+            actions.addView(clear, clearParams);
+        }
         TvFocusFrame btnCancel = createModalButton(activity, t, "取消", false);
         btnCancel.setOnClickListener(v -> dialog.dismiss());
         LinearLayout.LayoutParams blp1 = new LinearLayout.LayoutParams(
@@ -362,6 +390,11 @@ public final class TvDialogs {
         btnOk.setOnClickListener(v -> {
             String v1 = input1.getText() == null ? "" : input1.getText().toString().trim();
             String v2 = input2 == null || input2.getText() == null ? "" : input2.getText().toString();
+            if (kind == InputKind.YEAR && !v1.matches("[12][0-9]{3}")) {
+                input1.requestFocus();
+                input1.setError("请输入四位年份");
+                return;
+            }
             if (kind == InputKind.SUBTITLE_QUERY && v1.isEmpty()) {
                 input1.requestFocus();
                 input1.setError("请输入片名或剧集名");
@@ -386,7 +419,7 @@ public final class TvDialogs {
             btnOk.setId(View.generateViewId());
             input2.setNextFocusDownId(btnOk.getId());
         }
-        if (kind == InputKind.SUBTITLE_QUERY || kind == InputKind.SECRET) {
+        if (search || kind == InputKind.YEAR || kind == InputKind.SECRET) {
             btnOk.setId(View.generateViewId());
             input1.setNextFocusDownId(btnOk.getId());
             input1.setOnEditorActionListener((v, action, event) -> {
@@ -403,7 +436,7 @@ public final class TvDialogs {
         }
 
         card.addView(actions);
-        if (kind == InputKind.SUBTITLE_QUERY || kind == InputKind.SECRET || passwordSecond) {
+        if (search || kind == InputKind.YEAR || kind == InputKind.SECRET || passwordSecond) {
             // Floating TV keyboards cover the lower half without resizing the dialog window.
             FrameLayout.LayoutParams box = (FrameLayout.LayoutParams) card.getLayoutParams();
             box.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
@@ -463,7 +496,7 @@ public final class TvDialogs {
         return btn;
     }
 
-    static Dialog createBaseDialog(Activity activity) {
+    public static Dialog createBaseDialog(Activity activity) {
         Dialog d = new Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
         Window w = d.getWindow();
         if (w != null) {
@@ -473,7 +506,7 @@ public final class TvDialogs {
         return d;
     }
 
-    static LinearLayout createModalCard(Context c, LumaTheme t, int width1080) {
+    public static LinearLayout createModalCard(Context c, LumaTheme t, int width1080) {
         LinearLayout card = new LinearLayout(c);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setClipChildren(true);
@@ -492,7 +525,7 @@ public final class TvDialogs {
         return card;
     }
 
-    static FrameLayout wrapCentered(Context c, LinearLayout card, boolean inputForm) {
+    public static FrameLayout wrapCentered(Context c, LinearLayout card, boolean inputForm) {
         FrameLayout root = new FrameLayout(c);
         int inset = LumaTheme.px(c, inputForm ? 28 : 54);
         root.setPadding(0, inset, 0, inset);

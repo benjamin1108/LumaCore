@@ -22,6 +22,13 @@ public class DiscoveryFeedTest {
         return values;
     }
 
+    @Test public void successfulEmptyResultsAreNotARefreshLoop() {
+        assertTrue(feed.stale(100));
+        feed.accept("first", page(null), 100);
+        assertFalse(feed.stale(110));
+        assertTrue(feed.stale(1000000));
+    }
+
     @Test public void appendsInSourceOrderAndStopsLoops() {
         feed.accept("first", page("second", "1", "1", "2", "3", "4", "5"), 100);
         assertFalse(feed.nearEnd());

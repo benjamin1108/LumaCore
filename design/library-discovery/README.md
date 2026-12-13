@@ -1,6 +1,6 @@
-# 影视库、目录与发现 ｜ 首轮实施记录
+# 影视库、目录与发现 ｜ 3.1.8 首轮实施记录
 
-2026-12-13 · [产品需求与用例](../../docs/android-tv-library-discovery-prd.md) · [电视使用指南](../../guides/android-tv.md)
+2026-12-13 · [产品需求与用例](../../docs/android-tv-library-discovery-prd.md) · [电视使用指南](../../guides/android-tv.md) · [3.1.10 双站分类与首字母键盘](discovery-interaction.md)
 
 ## 在电视上试用
 
@@ -47,7 +47,7 @@
 
 应用测试 29 项，站点模块测试 13 项，均通过。项目的 `tests/Run-AndroidChecks.ps1` 在 Android TV 36 模拟器、SHIELD、Sony BRAVIA 和 Google TV Streamer 上均通过。实装版构建的 lint 报告为 0 个错误、99 个警告。
 
-## 真机覆盖安装
+## 3.1.8 真机覆盖安装
 
 NVIDIA SHIELD TV、Sony BRAVIA 4K GB 与 Google TV Streamer 均已保留数据覆盖安装。逐台核对了原始安装时间与设备上的 APK，三台首次安装时间均未改变。开发版沿用 3.1.8（39）。实装包的 SHA-256 为 `dc3c1a628ddfe5c491eb3e30fcc81f4dbed3f516bb4d415c0281d42439bddf7e`。
 

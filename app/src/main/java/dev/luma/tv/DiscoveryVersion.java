@@ -15,6 +15,8 @@ final class DiscoveryVersion {
     private static final Pattern GROUP = Pattern.compile(
             "(?i)-(?!dl\\b|rip\\b|ray\\b|hd\\b|ma\\b|[xh][.]?26[45]\\b)([a-z0-9][a-z0-9.]{1,25})$");
     private static final Pattern CODEC = Pattern.compile("([HX])[ ._-]?(26[45])");
+    private static final Pattern EPISODE = Pattern.compile(
+            "(?i)(?<![a-z0-9])S\\d{1,3}(?:[ ._-]?E\\d{1,4}(?:-E?\\d{1,4})?)?(?![a-z0-9])|(?:全|第)\\d{1,4}[季集]");
     private static final Pattern EXTENSION = Pattern.compile("(?i)\\.(mkv|mp4|m2ts|ts|avi|iso|mov)$");
     private static final String JOIN = "  ·  ";
     final String quality, edition, sound, size, original;
@@ -59,7 +61,10 @@ final class DiscoveryVersion {
             specs.editions.remove("Blu-ray");
             specs.editions.add(source.contains("蓝光") ? "蓝光原盘" : "原盘");
         } else if (source.contains("蓝光")) specs.editions.add("Blu-ray");
-        Set<String> video = new LinkedHashSet<>(specs.editions);
+        Set<String> video = new LinkedHashSet<>();
+        Matcher episode = EPISODE.matcher(source);
+        while (episode.find()) video.add(episode.group().toUpperCase(Locale.ROOT));
+        video.addAll(specs.editions);
         video.addAll(specs.picture);
         if (source.contains("国英双语")) video.add("国英双语");
         else if (source.contains("国语")) video.add("国语");

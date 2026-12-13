@@ -28,6 +28,7 @@ public final class SiteHttpClientTest {
         boundsBodyAndHandlesCompression();
         honorsRetryAfter();
         limitsRequestRate();
+        spacesSearchesAndCancelsDuringWait();
         System.out.println("SiteHttpClientTest 通过");
     }
 
@@ -122,6 +123,21 @@ public final class SiteHttpClientTest {
         client.get(START);
         check(System.nanoTime() - beforeFirst >= TimeUnit.MILLISECONDS.toNanos(35),
                 "请求间隔");
+    }
+
+    private static void spacesSearchesAndCancelsDuringWait() throws Exception {
+        SiteHttpClient client = client(uri -> null, new Queue(new Stub(200), new Stub(200)), 1024);
+        long start = System.nanoTime();
+        client.getSearch(START, 35);
+        client.getSearch(START, 35);
+        check(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(35), "独立搜索间隔");
+        Thread.currentThread().interrupt();
+        try {
+            expectFailure(() -> client.getSearch(START, 6000));
+            check(Thread.currentThread().isInterrupted(), "保留取消信号");
+        } finally {
+            Thread.interrupted();
+        }
     }
 
     private static SiteHttpClient client(SiteHttpClient.CookieProvider session,

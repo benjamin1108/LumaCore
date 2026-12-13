@@ -69,7 +69,7 @@ final class MemberHtml {
             } else if (node instanceof Element) {
                 Element element = (Element) node;
                 if (element.isBlock() || element.normalName().equals("br")) endLine();
-                if (boundary(element)) previous = "";
+                if (boundary(element) && !hasExternalCaption(element)) previous = "";
                 for (String key : LINK_ATTRIBUTES) {
                     String value = element.attr(key).trim();
                     if (!value.regionMatches(true, 0, "magnet:?", 0, 8)) continue;
@@ -94,6 +94,19 @@ final class MemberHtml {
         private boolean boundary(Element element) {
             return element.hasClass("ripay-content") || element.normalName().equals("li")
                     || element.normalName().equals("tr") || element.normalName().equals("hr");
+        }
+
+        // Bugu sometimes puts the filename and size in <p>…<br></p> immediately BEFORE
+        // the member card. Carry only that one caption. The first link consumes it, and
+        // a caption inside the card still supersedes it. Never cross a second boundary.
+        private boolean hasExternalCaption(Element element) {
+            if (jy || !element.hasClass("ripay-content") || previous.isEmpty()) return false;
+            Element paragraph = element.previousElementSibling();
+            if (paragraph == null || !paragraph.normalName().equals("p")
+                    || !previous.equals(clean(paragraph.text()))) return false;
+            boolean release = RELEASE.matcher(previous).find();
+            boolean quality = QUALITY.matcher(previous).find();
+            return (release || quality) && (SIZE.matcher(previous).find() || release && quality);
         }
 
         private void append(String text) {

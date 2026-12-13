@@ -553,6 +553,8 @@ public final class MainActivity extends Activity {
 
     void openHistory() { switchTab(TAB_HISTORY, true); }
 
+    int navigationSequence() { return navigation; }
+
     void focusDiscoveryTab() {
         if (activeTab == TAB_DISCOVERY) navTabs[TAB_DISCOVERY].requestFocus();
     }

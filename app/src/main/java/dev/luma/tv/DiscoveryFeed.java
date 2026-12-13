@@ -15,7 +15,7 @@ final class DiscoveryFeed {
     private final Set<String> ids = new HashSet<>();
     private final Set<String> visited = new HashSet<>();
     String next;
-    int position;
+    int position, offset;
     long refreshed;
 
     DiscoveryFeed(String first) {
@@ -23,7 +23,7 @@ final class DiscoveryFeed {
     }
 
     boolean stale(long now) {
-        return items.isEmpty() || now < refreshed || now - refreshed >= LIFETIME;
+        return refreshed == 0 || now < refreshed || now - refreshed >= LIFETIME;
     }
 
     boolean nearEnd() {
@@ -59,6 +59,7 @@ final class DiscoveryFeed {
                     break;
                 }
             }
+            if (position == 0) offset = 0;
         } else {
             append(page.items);
             next = page.nextPage;

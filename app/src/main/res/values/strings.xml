@@ -1,0 +1,4 @@
+<resources>
+    <string name="discovery_search_heading">搜索「%1$s」</string>
+    <string name="discovery_search_term">「%1$s」</string>
+</resources>

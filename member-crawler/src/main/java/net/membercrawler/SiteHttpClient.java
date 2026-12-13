@@ -73,6 +73,8 @@ public final class SiteHttpClient {
 
     private boolean started;
     private long lastStartNanos;
+    private final Object searchLock = new Object();
+    private long lastSearchEnd;
     private long cooldownStartNanos;
     private long cooldownNanos;
     private int cooldownStatus;
@@ -108,6 +110,30 @@ public final class SiteHttpClient {
 
     public Response get(URI uri) throws IOException {
         return request(uri, null, null);
+    }
+
+    // The site can return an HTTP 200 with only the shell of a page on rapid consecutive
+    // searches. Space these per account, independently of browsing and the HTTP cooldown.
+    Response getSearch(URI uri, int intervalMillis) throws IOException {
+        synchronized (searchLock) {
+            long interval = TimeUnit.MILLISECONDS.toNanos(intervalMillis);
+            if (lastSearchEnd != 0) {
+                long remaining = interval - (System.nanoTime() - lastSearchEnd);
+                if (remaining > 0) {
+                    try {
+                        TimeUnit.NANOSECONDS.sleep(remaining);
+                    } catch (InterruptedException cancelled) {
+                        Thread.currentThread().interrupt();
+                        throw new InterruptedIOException("已取消站点搜索");
+                    }
+                }
+            }
+            try {
+                return get(uri);
+            } finally {
+                lastSearchEnd = System.nanoTime();
+            }
+        }
     }
 
     // Only MemberLogin can supply a body. Redirects never replay credentials.

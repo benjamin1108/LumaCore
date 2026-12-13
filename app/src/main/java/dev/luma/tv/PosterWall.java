@@ -457,11 +457,13 @@ final class PosterWall {
             activeKey = "collection/" + collectionId;
             collectionId = 0;
             renderGallery(true, "");
-        } else if (!query.isEmpty() || filter != 0 || format != 0 || !source.isEmpty()) {
+        } else if (!query.isEmpty()) {
+            query = "";
+            renderGallery(true, "");
+        } else if (filter != 0 || format != 0 || !source.isEmpty()) {
             filter = 0;
             format = 0;
             source = "";
-            query = "";
             renderGallery(true, "");
         } else return false;
         return true;
@@ -471,6 +473,7 @@ final class PosterWall {
         final PosterWallTitle title;
         final boolean collection;
         final String key;
+        int rank;
         int members = 1;
         long addedAt;
         Entry(PosterWallTitle title, boolean collection) {
@@ -506,26 +509,35 @@ final class PosterWall {
 
     private void buildVisible() {
         prefetchedRow = -1;
+        visible = matchingEntries(query);
+    }
+
+    private List<Entry> matchingEntries(String query) {
         List<Entry> result = new ArrayList<>();
         Map<Integer, Entry> collections = new LinkedHashMap<>();
-        String term = query.trim().toLowerCase(Locale.ROOT);
+        TitleSearch search = query.isEmpty() ? null : new TitleSearch(query);
         for (PosterWallTitle title : titles) {
             if (filter == 1 && title.series || filter == 2 && !title.series) continue;
             if ((format != 0 || !source.isEmpty()) && preferredFormat(title) == null) continue;
             if (collectionId > 0 && title.collectionId() != collectionId) continue;
-            if (!term.isEmpty() && !(title.name() + " " + TextUtils.join(" ", title.queryNames()) + " " + title.value("originalTitle")
-                    + " " + title.value("collection")).toLowerCase(Locale.ROOT).contains(term)) continue;
+            int rank = search == null ? 0 : search.rank(title);
+            if (rank == TitleSearch.NONE) continue;
             if (filter == 3 && collectionId == 0) {
                 int id = title.collectionId();
                 if (id <= 0 || title.value("collection").isEmpty()) continue;
                 Entry series = collections.get(id);
                 if (series == null) {
                     series = new Entry(title, true);
+                    series.rank = rank;
                     collections.put(id, series);
                     result.add(series);
-                } else series.members++;
+                } else {
+                    series.members++;
+                    series.rank = Math.min(series.rank, rank);
+                }
             } else {
                 Entry entry = new Entry(title, false);
+                entry.rank = rank;
                 for (PosterLibrary.Item file : title.files) if (matchesFormat(file))
                     entry.addedAt = Math.max(entry.addedAt, file.addedAt);
                 result.add(entry);
@@ -536,7 +548,8 @@ final class PosterWall {
             int newest = Long.compare(b.addedAt, a.addedAt);
             return newest != 0 ? newest : a.key.compareTo(b.key);
         });
-        visible = result;
+        if (search != null) Collections.sort(result, (a, b) -> Integer.compare(a.rank, b.rank));
+        return result;
     }
 
     private PosterLibrary.Item preferredFormat(PosterWallTitle title) {
@@ -599,7 +612,7 @@ final class PosterWall {
                         activeKey = "";
                         renderGallery(true, "format");
                     })), buttonParams());
-            tools.addView(button(query.isEmpty() ? "搜索" : "清除搜索", "search", this::search), buttonParams());
+            tools.addView(button(query.isEmpty() ? "搜索" : "修改搜索", "search", this::search), buttonParams());
             browse = button(source.isEmpty() ? "来源" : sourceLabel(source), "sources", this::showSources);
             tools.addView(browse, buttonParams());
             syncButton = button("同步状态", "sync", this::showSync);
@@ -753,7 +766,9 @@ final class PosterWall {
     }
 
     private void updateGalleryLabels() {
-        count.setText(collectionId > 0 ? collectionName : "  " + visible.size()
+        count.setSingleLine(true);
+        count.setEllipsize(TextUtils.TruncateAt.END);
+        count.setText(!query.isEmpty() ? "  " + visible.size() + " 项 · " + query : collectionId > 0 ? collectionName : "  " + visible.size()
                 + (filter == 3 ? " 个合集" : " 部 · 最近添加优先"));
         noResults.setVisibility(visible.isEmpty() ? View.VISIBLE : View.GONE);
         noResults.setText(filter == 3 && query.isEmpty() ? "匹配到同系列电影后，合集会出现在这里" : "没有符合条件的影片");
@@ -779,13 +794,31 @@ final class PosterWall {
     }
 
     private void search() {
-        if (!query.isEmpty()) {
-            query = "";
-            renderGallery(true, "search");
-            return;
+        List<SearchPreview.Choice> choices = new ArrayList<>();
+        Map<Integer, SearchPreview.Choice> collections = new HashMap<>();
+        for (Entry entry : matchingEntries("")) {
+            SearchPreview.Choice choice = new SearchPreview.Choice(entry.key, entry.name(),
+                    entry.collection ? entry.members + " 部" : entry.title.release(), entry.cover());
+            if (entry.collection) collections.put(entry.title.collectionId(), choice);
+            else choice.addNames(entry.title);
+            choices.add(choice);
         }
-        TvDialogs.showDualInput(activity, null, "搜索影视库", "中文片名、原名或合集", "", null, null, false, "搜索",
-                (value, ignored) -> { query = value.trim(); renderGallery(true, query.isEmpty() ? "search" : ""); });
+        if (!collections.isEmpty()) for (PosterWallTitle title : titles) {
+            SearchPreview.Choice collection = collections.get(title.collectionId());
+            if (collection != null && preferredFormat(title) != null) collection.addNames(title);
+        }
+        new TitleKeyboard(activity, "", query, choices, (value, choice) -> {
+            if (closed || !observing) return;
+            query = value;
+            activeKey = choice == null ? "" : choice.key;
+            activeSlot = 0;
+            renderGallery(choice == null, "");
+            if (choice != null) {
+                int selected = indexOf(choice.key);
+                if (selected >= 0) open(visible.get(selected));
+                else focusContent();
+            }
+        });
     }
 
     private void renderHero(Entry entry) {

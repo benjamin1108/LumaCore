@@ -22,14 +22,19 @@ import dev.luma.tv.drive.DriveTransfer.Resource;
 import dev.luma.tv.ui.CinemaArtworkView;
 import dev.luma.tv.ui.LumaIcons;
 import dev.luma.tv.ui.LumaTheme;
+import dev.luma.tv.ui.TvDialogs;
 import dev.luma.tv.ui.TvFocusFrame;
 import java.io.IOException;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.EnumMap;
-import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Future;
 import net.membercrawler.Crawler;
 import net.membercrawler.MemberSite;
@@ -40,7 +45,6 @@ import net.membercrawler.SiteHttpClient;
 final class DiscoveryTab {
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
-    private static final String[] CATEGORIES = {"4K 电影", "4K UHD 原盘", "蓝光电影", "3D 蓝光"};
     private final MainActivity host;
     private final LumaTheme theme;
     private final PosterWallArtwork artwork;
@@ -52,8 +56,9 @@ final class DiscoveryTab {
     private final SharedPreferences preferences;
     private LinearLayout home;
     private TextView heading;
-    private View defaultButton, waitingFocus;
-    private Shelf lastShelf;
+    private View defaultButton, waitingFocus, exitSearch;
+    private Shelf lastShelf, beforeSearch;
+    private String query = "";
     private boolean active, enabled;
     private Detail detail;
 
@@ -111,6 +116,11 @@ final class DiscoveryTab {
             if (detail != null) detail.close();
             detail = null;
             waitingFocus = null;
+            if (!query.isEmpty()) {
+                query = "";
+                beforeSearch = null;
+                for (Shelf shelf : shelves.values()) shelf.restoreBrowse();
+            }
             buildHome();
             if (refocus) focusContent();
         }
@@ -154,7 +164,15 @@ final class DiscoveryTab {
     }
 
     boolean onBack() {
-        if (detail == null) return false;
+        if (detail == null) {
+            if (!query.isEmpty()) {
+                search("");
+                return true;
+            }
+            if (lastShelf != null && lastShelf.closeCollection()) return true;
+            for (Shelf shelf : shelves.values()) if (shelf.closeCollection()) return true;
+            return false;
+        }
         detail.close();
         transfers.dismissPendingDialogs();
         backdrop.setVisibility(View.GONE);
@@ -167,6 +185,58 @@ final class DiscoveryTab {
 
     private void settings() {
         host.startActivity(new Intent(host, DiscoverySettingsActivity.class));
+    }
+
+    private void askSearch() {
+        Map<String, SearchPreview.Choice> loaded = new LinkedHashMap<>();
+        ArrayList<String> sites = new ArrayList<>();
+        for (Shelf shelf : shelves.values()) {
+            sites.add(shelf.name);
+            shelf.addTitles(loaded, shelf.feed);
+        }
+        for (Shelf shelf : shelves.values()) {
+            for (DiscoveryFeed stored : shelf.feeds.values()) shelf.addTitles(loaded, stored);
+        }
+        new TitleKeyboard(host, TextUtils.join("、", sites), query, new ArrayList<>(loaded.values()), (text, choice) -> {
+            String term = choice == null ? text : choice.key;
+            if (term.equals(query)) focusContent();
+            else search(term);
+        });
+    }
+
+    private void search(String text) {
+        if (!active || query.equals(text)) return;
+        if (query.isEmpty()) beforeSearch = lastShelf;
+        query = text;
+        waitingFocus = null;
+        defaultButton.requestFocus();
+        exitSearch.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
+        for (Shelf shelf : shelves.values()) {
+            if (text.isEmpty()) shelf.restoreBrowse();
+            else {
+                if (shelf.beforeSearchFeed == null) shelf.beforeSearchFeed = shelf.feed;
+                shelf.switchTo(new DiscoveryFeed(MemberSite.searchPage(shelf.source, text)));
+            }
+            shelf.refreshIfStale();
+        }
+        if (text.isEmpty()) {
+            lastShelf = beforeSearch;
+            beforeSearch = null;
+            heading.setText("最近更新");
+            focusContent();
+        } else {
+            lastShelf = null;
+            heading.setText(host.getString(R.string.discovery_search_heading, text));
+            waitingFocus = defaultButton;
+        }
+    }
+
+    private void more() {
+        TvDialogs.showOptions(host, null, "发现", Arrays.asList("刷新当前列表", "管理账号"), TvDialogs.NO_SELECTION, idx -> {
+            if (idx == 0) {
+                for (Shelf shelf : shelves.values()) shelf.load(shelf.feed.first);
+            } else settings();
+        });
     }
 
     private void buildHome() {
@@ -195,11 +265,11 @@ final class DiscoveryTab {
         heading = label("最近更新", 36, theme.textPrimary, 1);
         heading.setTypeface(LumaTheme.TYPE_BOLD);
         tools.addView(heading, new LinearLayout.LayoutParams(0, WRAP, 1));
-        defaultButton = action(tools, "刷新", LumaIcons.REFRESH, false, () -> {
-            for (Shelf shelf : shelves.values()) shelf.load(shelf.feed.first);
-        });
+        defaultButton = action(tools, "搜索", LumaIcons.SEARCH, false, this::askSearch);
+        exitSearch = action(tools, "退出搜索", LumaIcons.BACK, false, () -> search(""));
+        exitSearch.setVisibility(View.GONE);
         action(tools, "转存记录", LumaIcons.HISTORY, false, transfers::history);
-        action(tools, "管理账号", LumaIcons.SETTINGS, false, this::settings);
+        action(tools, "更多", LumaIcons.LIST, false, this::more);
         home.addView(tools, MATCH, px(80));
         for (Shelf shelf : shelves.values()) {
             ViewGroup old = (ViewGroup) shelf.view.getParent();
@@ -215,6 +285,10 @@ final class DiscoveryTab {
         button.setOnKeyListener((v, key, event) -> {
             if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
             waitingFocus = null;
+            if (key == KeyEvent.KEYCODE_DPAD_DOWN && !shelves.isEmpty()) {
+                for (Shelf shelf : shelves.values()) if (shelf.enterRow()) break;
+                return true;
+            }
             if (key != KeyEvent.KEYCODE_DPAD_UP) return false;
             host.focusDiscoveryTab();
             return true;
@@ -225,39 +299,83 @@ final class DiscoveryTab {
         return button;
     }
 
+    private Shelf adjacent(Shelf shelf) {
+        for (Shelf other : shelves.values()) if (other != shelf) return other;
+        return null;
+    }
+
     private final class Shelf extends RecyclerView.Adapter<Tile> {
         final Source source;
         final String scope;
         final String name;
         final LinearLayout view = column();
         final TextView status = label("", 21, theme.textSecondary, 1);
+        final TextView searchCaption = label("", 24, theme.textSecondary, 1);
         final TextView empty = label("", 28, theme.textSecondary, 2);
         final FrameLayout stage = new FrameLayout(host);
         final RecyclerView list = new RecyclerView(host) {
+            private int lastDirection;
+            private long lastStep;
+
             @Override public boolean dispatchKeyEvent(KeyEvent event) {
                 int key = event.getKeyCode();
-                if (event.getAction() == KeyEvent.ACTION_DOWN && getFocusedChild() != null
-                        && (key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT)) {
-                    int index = getChildAdapterPosition(getFocusedChild());
-                    if (index == NO_POSITION || isComputingLayout()) return true;
-                    int neighbor = index + (key == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1);
-                    if (neighbor < 0) return true;
-                    if (neighbor >= feed.items.size()) {
-                        if (failed == null) load(feed.next);
+                if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                    if (key == KeyEvent.KEYCODE_DPAD_UP) {
+                        if (query.isEmpty()) selector.requestFocus();
+                        else if (retry.isShown()) retry.requestFocus();
+                        else previousShelf();
                         return true;
                     }
-                    // Only advance within this row. Detached neighbors are laid out by the manager.
-                    ViewHolder holder = findViewHolderForAdapterPosition(neighbor);
-                    if (holder != null && holder.itemView.requestFocus()) return true;
+                    if (key == KeyEvent.KEYCODE_DPAD_DOWN) {
+                        nextShelf();
+                        return true;
+                    }
                 }
-                return super.dispatchKeyEvent(event);
+                if (event.getAction() != KeyEvent.ACTION_DOWN
+                        || key != KeyEvent.KEYCODE_DPAD_LEFT && key != KeyEvent.KEYCODE_DPAD_RIGHT)
+                    return super.dispatchKeyEvent(event);
+                View current = getFocusedChild();
+                if (current == null || isComputingLayout()) return true;
+                int index = getChildAdapterPosition(current);
+                if (index == NO_POSITION) return true;
+                int direction = key == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1;
+                int neighbor = index + direction;
+                if (neighbor < 0) return true;
+                if (neighbor >= feed.items.size()) {
+                    if (failed == null) load(feed.next);
+                    return true;
+                }
+                if (event.getRepeatCount() > 0 && direction == lastDirection
+                        && event.getEventTime() - lastStep < 90) return true;
+                lastStep = event.getEventTime();
+                lastDirection = direction;
+
+                // A TV must attach the adjacent poster before handing it focus. Otherwise
+                // RecyclerView's smooth scroll and FocusFinder can select a different row.
+                stopScroll();
+                int stride = current.getWidth() + ((LayoutParams) current.getLayoutParams()).rightMargin;
+                int left = current.getLeft() + direction * stride;
+                int offset = Math.max(getPaddingLeft(), Math.min(left,
+                        getWidth() - getPaddingRight() - current.getWidth()));
+                if (left != offset) scrollBy(left - offset, 0);
+                ViewHolder holder = findViewHolderForAdapterPosition(neighbor);
+                if (holder == null || !holder.itemView.requestFocus()) focusAfterLayout(neighbor, offset - getPaddingLeft());
+                return true;
             }
         };
         final LinearLayoutManager layout = new LinearLayoutManager(host, RecyclerView.HORIZONTAL, false);
-        final Map<String, DiscoveryFeed> feeds = new HashMap<>();
-        final TvFocusFrame[] categories = new TvFocusFrame[CATEGORIES.length];
+        final Map<String, DiscoveryFeed> feeds = new LinkedHashMap<String, DiscoveryFeed>(16, 0.75f, true) {
+            @Override protected boolean removeEldestEntry(Map.Entry<String, DiscoveryFeed> entry) {
+                return size() > 16;
+            }
+        };
+        final Set<String> tags = new LinkedHashSet<>();
+        final TvFocusFrame selector;
+        final TextView selection = label("", 24, theme.textPrimary, 1);
         final TvFocusFrame retry;
-        DiscoveryFeed feed;
+        DiscoveryFeed feed, beforeSearchFeed;
+        DiscoveryCatalog catalog;
+        String collection = "";
         String failed;
         boolean verification;
         int posterWidth;
@@ -269,27 +387,57 @@ final class DiscoveryTab {
             this.scope = scope;
             name = source == Source.JYHUI ? "极影会" : "布谷 TV";
             LinearLayout header = horizontal();
+            header.setPadding(px(12), 0, px(12), 0);
             TextView title = label(name, 28, theme.textPrimary, 1);
             title.setTypeface(LumaTheme.TYPE_BOLD);
             header.addView(title);
-            if (source == Source.BUGUTV) {
-                for (int i = 0; i < categories.length; i++) {
-                    int index = i;
-                    categories[i] = chip(header, CATEGORIES[i], () -> select(index));
-                }
-            }
+            selector = new TvFocusFrame(host, theme, TvFocusFrame.Style.BUTTON, theme.buttonRadiusPx);
+            selection.setMaxWidth(px(910));
+            selection.setPadding(px(24), 0, px(58), 0);
+            selection.setGravity(Gravity.CENTER_VERTICAL);
+            selector.addView(selection, new FrameLayout.LayoutParams(WRAP, MATCH));
+            selector.bindText(selection, theme.textPrimary);
+            ImageView arrow = new ImageView(host);
+            LumaIcons.IconDrawable icon = LumaIcons.get(LumaIcons.CHEVRON_RIGHT, theme.textSecondary);
+            arrow.setImageDrawable(icon);
+            arrow.setRotation(90);
+            selector.bindIcon(arrow, icon, theme.textSecondary);
+            FrameLayout.LayoutParams arrowParams = new FrameLayout.LayoutParams(px(24), px(24), Gravity.END | Gravity.CENTER_VERTICAL);
+            arrowParams.rightMargin = px(18);
+            selector.addView(arrow, arrowParams);
+            LinearLayout.LayoutParams selectorParams = new LinearLayout.LayoutParams(WRAP, px(52));
+            selectorParams.leftMargin = px(22);
+            header.addView(selector, selectorParams);
+            searchCaption.setMaxWidth(px(910));
+            searchCaption.setPadding(px(20), 0, 0, 0);
+            header.addView(searchCaption);
+            selector.setOnClickListener(v -> {
+                waitingFocus = null;
+                new DiscoveryPicker(host, name, catalog, this::select);
+            });
+            selector.setOnKeyListener(this::headerKey);
             status.setGravity(Gravity.END);
             header.addView(status, new LinearLayout.LayoutParams(0, WRAP, 1));
             retry = chip(header, "重试", this::retryFailed);
+            retry.setOnKeyListener(this::headerKey);
             retry.setVisibility(View.GONE);
             view.addView(header, MATCH, px(60));
             view.setGravity(Gravity.CENTER_VERTICAL);
-            int saved = scope.equals(preferences.getString("scope", "")) ? preferences.getInt("category", 0) : 0;
-            use(source == Source.BUGUTV && saved >= 0 && saved < categories.length ? saved : 0);
+            String saved = scope.equals(preferences.getString(source.id + ".scope", ""))
+                    ? preferences.getString(source.id + ".category", "") : "";
+            if (saved.isEmpty() && source == Source.BUGUTV && scope.equals(preferences.getString("scope", ""))) {
+                int old = preferences.getInt("category", 0);
+                MemberSite.BuguFeed[] legacy = MemberSite.BuguFeed.values();
+                if (old >= 0 && old < legacy.length) saved = legacy[old].url;
+            }
+            catalog = new DiscoveryCatalog(source, saved, tags);
+            feed = feeds.computeIfAbsent(catalog.url, DiscoveryFeed::new);
+            updateSelection();
             list.setLayoutManager(layout);
             list.setAdapter(this);
             list.setFocusable(false);
             list.setItemAnimator(null);
+            list.setHasFixedSize(true);
             list.setPadding(px(12), px(14), px(12), px(14));
             // The selected poster expands into the gutter. Keep all four focus edges visible.
             list.setClipToPadding(false);
@@ -326,26 +474,97 @@ final class DiscoveryTab {
             status.setText(missing ? "" : text);
         }
 
-        private void use(int index) {
-            String url = source.firstPage;
-            if (source == Source.BUGUTV) {
-                for (int i = 0; i < categories.length; i++) categories[i].setSelectedState(index == i);
-                url = MemberSite.BuguFeed.values()[index].url;
+        private void addTitles(Map<String, SearchPreview.Choice> loaded, DiscoveryFeed from) {
+            for (Crawler.Item item : from.items) {
+                if (item.title.isEmpty() || MemberSite.isCollection(source, item.url)) continue;
+                String term = DiscoveryVersion.filmName(item.title);
+                if (!loaded.containsKey(term)) loaded.put(term,
+                        new SearchPreview.Choice(term, term, name, item.cover));
             }
-            feed = feeds.computeIfAbsent(url, DiscoveryFeed::new);
         }
 
-        private void select(int index) {
+        private boolean enterRow() {
+            if (query.isEmpty()) return selector.requestFocus();
+            return retry.isShown() ? retry.requestFocus() : focusCard();
+        }
+
+        private void previousShelf() {
+            Shelf previous = source == Source.BUGUTV ? adjacent(this) : null;
+            if (previous == null || !previous.focusCard() && !previous.enterRow()) defaultButton.requestFocus();
+        }
+
+        private void nextShelf() {
+            Shelf next = source == Source.JYHUI ? adjacent(this) : null;
+            if (next != null) next.enterRow();
+        }
+
+        private boolean headerKey(View button, int key, KeyEvent event) {
+            if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+            waitingFocus = null;
+            if (key == KeyEvent.KEYCODE_DPAD_DOWN) {
+                if (!focusCard()) nextShelf();
+            } else if (key == KeyEvent.KEYCODE_DPAD_UP) {
+                previousShelf();
+            } else if (key == KeyEvent.KEYCODE_DPAD_LEFT) selector.requestFocus();
+            else if (key == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                if (retry.isShown()) retry.requestFocus();
+            } else return false;
+            return true;
+        }
+
+        private void updateSelection() {
+            selector.setVisibility(query.isEmpty() ? View.VISIBLE : View.GONE);
+            searchCaption.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
+            searchCaption.setText(host.getString(R.string.discovery_search_term, query));
+            String value = collection.isEmpty() ? "分类    " + catalog.compact : catalog.compact + "   /   " + collection;
+            selection.setText(value);
+            selector.setContentDescription(name + " · " + value);
+        }
+
+        private void switchTo(DiscoveryFeed target) {
             cancel();
-            use(index);
-            preferences.edit().putString("scope", scope).putInt("category", index).apply();
+            list.stopScroll();
+            if (list.hasFocus() || retry.hasFocus()) selector.requestFocus();
+            feed = target;
+            updateSelection();
             failed = null;
             verification = false;
             retry.setVisibility(View.GONE);
             notifyDataSetChanged();
-            layout.scrollToPositionWithOffset(feed.position, 0);
-            if (!focusCard()) waitingFocus = categories[index];
+            layout.scrollToPositionWithOffset(feed.position, feed.offset);
+        }
+
+        private void browse(String url) {
+            lastShelf = this;
+            switchTo(feeds.computeIfAbsent(url, DiscoveryFeed::new));
+            if (!focusCard()) {
+                heading.setText(collection.isEmpty() ? catalog.summary : collection);
+                selector.requestFocus();
+                waitingFocus = selector;
+            }
             refreshIfStale();
+        }
+
+        void restoreBrowse() {
+            if (beforeSearchFeed == null) return;
+            switchTo(beforeSearchFeed);
+            beforeSearchFeed = null;
+        }
+
+        private void select(String url) {
+            if (!current()) return;
+            collection = "";
+            catalog = new DiscoveryCatalog(source, url, tags);
+            preferences.edit().putString(source.id + ".scope", scope)
+                    .putString(source.id + ".category", catalog.url).apply();
+            browse(catalog.url);
+        }
+
+        boolean closeCollection() {
+            if (collection.isEmpty()) return false;
+            collection = "";
+            browse(catalog.url);
+            return true;
         }
 
         void refreshIfStale() {
@@ -360,6 +579,8 @@ final class DiscoveryTab {
 
         private String stamp() {
             if (feed.refreshed == 0) return "";
+            if (feed.items.isEmpty()) return query.isEmpty() ? "当前分类暂无内容" : "没有找到「" + query + "」";
+            if (!query.isEmpty()) return (feed.next == null ? "共 " : "已加载 ") + feed.items.size() + " 部";
             return "更新于 " + new SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(new Date(feed.refreshed));
         }
 
@@ -389,16 +610,22 @@ final class DiscoveryTab {
                         boolean restore = list.hasFocus() && url.equals(first);
                         int oldSize = feed.items.size();
                         feed.accept(url, page, System.currentTimeMillis());
+                        if (tags.addAll(page.tags)) catalog = new DiscoveryCatalog(source, catalog.url, tags);
                         if (url.equals(first)) {
                             notifyDataSetChanged();
-                            layout.scrollToPositionWithOffset(feed.position, 0);
+                            layout.scrollToPositionWithOffset(feed.position, feed.offset);
                         } else {
                             int count = feed.items.size() - oldSize;
                             if (count > 0) notifyItemRangeInserted(oldSize, count);
                         }
                         showStatus(stamp());
-                        if (restore || waitingFocus != null && waitingFocus.hasFocus()
-                                && (waitingFocus == defaultButton || view.hasFocus())) focusCard();
+                        if (detail == null && (restore || waitingFocus != null && waitingFocus.hasFocus()
+                                && (waitingFocus == defaultButton || view.hasFocus()))) {
+                            if (!focusCard() && (restore || retry.hasFocus())) {
+                                if (query.isEmpty()) selector.requestFocus();
+                                else defaultButton.requestFocus();
+                            }
+                        }
                         retry.setVisibility(View.GONE);
                     });
                 } catch (IOException | RuntimeException error) {
@@ -422,18 +649,25 @@ final class DiscoveryTab {
             heading.setText(nameOf(feed.items.get(target)));
             RecyclerView.ViewHolder visible = list.findViewHolderForAdapterPosition(target);
             if (!list.hasPendingAdapterUpdates() && visible != null && visible.itemView.requestFocus()) return true;
-            layout.scrollToPositionWithOffset(target, 0);
+            focusAfterLayout(target, feed.offset);
+            return true;
+        }
+
+        private void focusAfterLayout(int target, int offset) {
+            DiscoveryFeed expected = feed;
+            int input = host.navigationSequence();
+            list.stopScroll();
+            layout.scrollToPositionWithOffset(target, offset);
             list.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
                 @Override public boolean onPreDraw() {
                     list.getViewTreeObserver().removeOnPreDrawListener(this);
-                    if (active && list.isShown()) {
+                    if (active && list.isShown() && feed == expected && input == host.navigationSequence()) {
                         RecyclerView.ViewHolder holder = list.findViewHolderForAdapterPosition(target);
                         if (holder != null) holder.itemView.requestFocus();
                     }
                     return true;
                 }
             });
-            return true;
         }
 
         @Override public int getItemCount() { return feed.items.size(); }
@@ -459,7 +693,9 @@ final class DiscoveryTab {
                 int index = tile.getBindingAdapterPosition();
                 if (!focused || index < 0 || index >= feed.items.size() || feed.items.get(index) != item) return;
                 lastShelf = this;
+                waitingFocus = null;
                 feed.position = index;
+                feed.offset = Math.max(0, v.getLeft() - list.getPaddingLeft());
                 heading.setText(title);
                 if (feed.nearEnd() && failed == null) load(feed.next);
             });
@@ -468,6 +704,11 @@ final class DiscoveryTab {
                 if (index < 0 || index >= feed.items.size() || feed.items.get(index) != item || detail != null || !current()) return;
                 lastShelf = this;
                 feed.position = index;
+                if (MemberSite.isCollection(source, item.url)) {
+                    collection = title;
+                    browse(item.url);
+                    return;
+                }
                 transfers.dismissPendingDialogs();
                 detail = new Detail(this, item);
                 home.setVisibility(View.INVISIBLE);
@@ -590,7 +831,8 @@ final class DiscoveryTab {
     }
 
     private static String message(Exception error) {
-        if (error instanceof SiteAccounts.AccountException) return error.getMessage();
+        if (error instanceof SiteAccounts.AccountException || error instanceof MemberSite.ListException)
+            return error.getMessage();
         if (error instanceof SiteHttpClient.HttpStatusException) {
             int code = ((SiteHttpClient.HttpStatusException) error).status;
             if (code == 429 || code == 503) return "站点繁忙，请稍后再试";

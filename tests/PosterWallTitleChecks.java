@@ -49,6 +49,12 @@ public final class PosterWallTitleChecks {
 
     static void run() throws Exception {
         checkLaunch();
+        PosterLibrary.Item earth = item(CoreBridge.DRIVE_LOCAL, "earth", "流浪地球2.2023.2160p.mkv");
+        PosterWallTitle movie = PosterWallTitle.group(Collections.singletonList(earth), Collections.emptyList()).get(0);
+        for (String query : new String[]{"LLDQ2", "流浪dq2", "地球", "ｌｌ地球"})
+            check(new TitleSearch(query).rank(movie) < TitleSearch.NONE, "packaged library search " + query);
+        check(new TitleSearch("cqsl").rank("重庆森林") < TitleSearch.NONE, "polyphonic initials on Android");
+        System.out.println("PASS packaged search dictionary, title text and mixed Chinese initials");
         for (int count : new int[]{1, 9, 10, 17, 18, 260, 261, 270}) {
             for (int column = 0; column < Math.min(count, PosterGrid.COLUMNS); column++) {
                 int position = column;

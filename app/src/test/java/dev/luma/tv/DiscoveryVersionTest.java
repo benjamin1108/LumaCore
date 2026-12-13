@@ -26,6 +26,23 @@ public class DiscoveryVersionTest {
         }
     }
 
+    @Test public void distinguishesSeriesEpisodesEvenWithFullVideoTags() {
+        assertTrue(release("Example.S03E02.2160p.WEB-DL.mkv", "").edition.startsWith("S03E02"));
+        assertTrue(release("Example.S03.1080p.BluRay.全8集", "").edition.startsWith("S03  ·  全8集"));
+        assertTrue(release("Example.第2季.第10集", "").edition.contains("第10集"));
+    }
+
+    @Test public void cardCaptionDisplaysSeasonHdrAudioCodecAndSizeForHashOnlyMagnet() {
+        String caption = "Blade.Runner.2099.S01.2160p.AMZN.WEB-DL.DV.HDR10+.DDP5.1.Atmos.H265.MP4-BTM";
+        DiscoveryVersion result = DiscoveryVersion.from(new Crawler.Magnet(
+                "magnet:?xt=urn:btih:0000000000000000000000000000000000000001", caption, "2160p", "53.50GB"), "银翼杀手");
+        assertEquals(caption, result.original);
+        assertEquals("4K", result.quality);
+        assertEquals("S01  ·  WEB-DL  ·  Dolby Vision  ·  HDR10+", result.edition);
+        assertEquals("DDP5.1  ·  Atmos  ·  H.265  ·  BTM", result.sound);
+        assertEquals("53.50GB", result.size);
+    }
+
     @Test public void comparesTheReleaseWithoutLosingItsOriginalName() {
         String full = "Shelter.2026.2160p.AMZN.WEB-DL.HDR.DDP5.1.H265.MP4-BEN.THE.MEN";
         DiscoveryVersion result = release(full, "WEB-4K");

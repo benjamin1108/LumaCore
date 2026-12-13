@@ -8,6 +8,9 @@ import org.jsoup.select.Elements;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.util.Collections;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -17,8 +20,14 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** 极影会的电影库和布谷 TV 的电影分类。每个实例对应一个列表入口。 */
+/** One site and one immutable feed, including its search or category constraints. */
 public final class MemberSite implements Crawler.Site {
+    /** A known list format or navigation failure. Only fixed strings are shown on TV. */
+    public static final class ListException extends IOException {
+        private static final long serialVersionUID = 1L;
+        private ListException(String message) { super(message); }
+    }
+
     public static final class LoginRequired extends IOException {
         private static final long serialVersionUID = 1L;
         LoginRequired() { super("站点需要重新验证"); }
@@ -56,7 +65,19 @@ public final class MemberSite implements Crawler.Site {
         BuguFeed(String path) { this.url = "https://www.bugutv.vip" + path; }
     }
 
-    /** 宿主可返回 WebView 完成页面渲染后的地址和 HTML。引擎可以并发调用此接口。 */
+    public static String searchPage(Source source, String text) {
+        String keyword = text.trim();
+        if (keyword.isEmpty()) return source.firstPage;
+        try {
+            String encoded = URLEncoder.encode(keyword, "UTF-8").replace("+", "%20");
+            return source == Source.JYHUI ? "https://" + source.host + "/search-results/?keyword=" + encoded
+                    : "https://" + source.host + "/?s=" + encoded;
+        } catch (java.io.UnsupportedEncodingException impossible) {
+            throw new AssertionError(impossible);
+        }
+    }
+
+    /** 用于离线测试或宿主提供的页面加载器。 */
     public interface PageLoader { LoadedPage load(String url) throws IOException; }
 
     public static final class LoadedPage {
@@ -73,13 +94,16 @@ public final class MemberSite implements Crawler.Site {
 
     private final Source source;
     private final String firstPage;
+    private final String keyword;
     private final DocumentLoader loader;
 
     public MemberSite(Source source, SiteHttpClient client) { this(source, source.firstPage, client); }
 
     public MemberSite(Source source, String firstPage, SiteHttpClient client) {
         this(source, firstPage, (DocumentLoader) url -> {
-            SiteHttpClient.Response response = client.get(URI.create(url));
+            URI target = URI.create(url);
+            SiteHttpClient.Response response = source == Source.BUGUTV && !query(target, "s").isEmpty()
+                    ? client.getSearch(target, 6300) : client.get(target);
             return Jsoup.parse(new ByteArrayInputStream(response.body), null, response.uri.toString());
         });
     }
@@ -97,6 +121,7 @@ public final class MemberSite implements Crawler.Site {
         this.firstPage = firstPage;
         this.loader = loader;
         if (!source.allows(firstPage)) throw new IllegalArgumentException("列表入口必须是本站 HTTPS 地址");
+        keyword = query(URI.create(firstPage), source == Source.JYHUI ? "keyword" : "s");
     }
 
     @Override public String id() { return source.id; }
@@ -104,7 +129,23 @@ public final class MemberSite implements Crawler.Site {
 
     @Override public Crawler.Page list(String pageUrl) throws IOException {
         requireListAddress(pageUrl);
-        return readList(loader.load(pageUrl));
+        Crawler.Page page = readList(loader.load(pageUrl));
+        if (source != Source.BUGUTV || !URI.create(firstPage).getPath().equals("/4kzhuanti")) return page;
+        // The editor's article links to collections in a specific order but omits their artwork.
+        // One catalogue request supplies covers for the whole row, without opening each collection.
+        String all = "https://" + source.host + "/series";
+        try {
+            Crawler.Page covers = new MemberSite(source, all, loader).list(all);
+            Map<String, Crawler.Item> lookup = new LinkedHashMap<>();
+            for (Crawler.Item item : covers.items) lookup.put(item.id, item);
+            List<Crawler.Item> featured = new ArrayList<>();
+            for (Crawler.Item item : page.items) featured.add(lookup.getOrDefault(item.id, item));
+            return new Crawler.Page(featured, null);
+        } catch (LoginRequired | java.io.InterruptedIOException e) {
+            throw e;
+        } catch (IOException unavailable) {
+            return page;
+        }
     }
 
     @Override public Crawler.Movie detail(Crawler.Item item) throws IOException {
@@ -124,34 +165,102 @@ public final class MemberSite implements Crawler.Site {
         requireMemberPage(doc);
         requireListAddress(doc.location());
         boolean jy = source == Source.JYHUI;
-        Element grid = doc.selectFirst(jy ? "#movie-grid" : ".archive .posts-wrapper");
-        if (grid == null) throw new IOException("未找到电影列表，请检查登录状态和页面结构");
-        Elements links = grid.select(jy ? ".movie-card > a[href]" : "article.post-grid .entry-title a[href]");
+        String path = URI.create(firstPage).getPath().replaceFirst("/+$", "");
+        if (path.equals(jy ? "/playlist" : "/series") || !jy && path.equals("/4kzhuanti"))
+            return collections(doc, jy, path.equals("/4kzhuanti"));
+        boolean playlist = jy && isCollection(source, firstPage);
+        Element grid = doc.selectFirst(playlist ? ".playlist-list" : jy ? "#movie-grid" : ".posts-wrapper");
+        if (!jy && !keyword.isEmpty() && grid == null && doc.body().text().trim().isEmpty())
+            throw new ListException("站点暂未返回搜索结果，请稍后重试");
+        if (grid == null &&
+                (doc.selectFirst(".no-results, .no-posts, .no-movies, .empty-results") != null
+                 || doc.text().matches("(?s).*(未找到|没有找到|没有符合|暂无相关|没有相关|未搜索到|暂无影片).*")))
+            return new Crawler.Page(Collections.emptyList(), null);
+        if (grid == null) throw new ListException("未识别到影片列表，请稍后重试");
+        Elements links = grid.select(playlist ? "a.movie-item[href]" : jy ? ".movie-card > a[href]"
+                : "article.post-grid .entry-title a[href]");
         Map<String, Crawler.Item> unique = new LinkedHashMap<>();
         for (Element a : links) {
             String url = MemberHtml.httpUrl(a, "href");
+            if (playlist && source.allows(url)) {
+                URI entry = URI.create(url);
+                String movie = query(entry, "movie_id");
+                if (entry.getPath().equals("/") && movie.matches("[0-9]+")) url = "https://" + source.host + "/movie/" + movie;
+            }
             String id = detailId(url);
             if (id == null || unique.containsKey(id)) continue;
             // Let the TV show the feed immediately and fetch the member links only on selection.
-            Element card = a.closest(jy ? ".movie-card" : "article.post-grid");
+            Element card = playlist ? a : a.closest(jy ? ".movie-card" : "article.post-grid");
             Element image = card.selectFirst("img");
             String title = a.attr("title").trim();
+            if (playlist) title = card.select(".item-title").text().replaceFirst("^\\d+[.、]\\s*", "");
+            if (title.isEmpty() && jy) title = card.select(".card-main-title").text();
             if (title.isEmpty()) title = jy ? card.select(".movie-title, h2, h3").text() : a.text();
             if (title.isEmpty() && image != null) title = image.attr("alt").trim();
             if (title.isEmpty()) title = a.text();
             unique.put(id, new Crawler.Item(id, url, title, image == null ? "" : MemberHtml.imageUrl(image)));
         }
-        if (unique.isEmpty()) throw new IOException("已找到列表容器，未识别到影片条目");
-        Elements navigation = doc.select(jy ? ".movie-pagination a[href]" : ".pagination a[href]");
+        if (unique.isEmpty() && (!links.isEmpty() || keyword.isEmpty() && !path.equals("/search-results")
+                && grid.selectFirst(".no-results, .no-posts, .no-movies, .empty-results") == null))
+            throw new ListException("未识别到影片条目，请稍后重试");
+        Set<String> tags = new LinkedHashSet<>();
+        if (!jy) {
+            for (Element a : doc.select("main ul.filter a[href*=/tag/]")) {
+                String url = MemberHtml.httpUrl(a, "href");
+                String label = a.text().trim();
+                if (source.allows(url) && label.matches("[\\p{L}\\p{N}]{1,12}")
+                        && URI.create(url).getPath().replaceFirst("/+$", "").equals("/tag/" + label)) tags.add(label);
+            }
+        }
+        return new Crawler.Page(new ArrayList<>(unique.values()), next(doc, jy ? ".movie-pagination" : ".pagination"),
+                new ArrayList<>(tags));
+    }
+
+    public static boolean isCollection(Source source, String url) {
+        if (!source.allows(url)) return false;
+        URI uri = URI.create(url);
+        String path = uri.getPath();
+        return uri.getRawQuery() == null && !path.contains("\\") && !path.contains("/.")
+                && path.matches((source == Source.JYHUI ? "/playlist/" : "/series/") + "[^/]+/?");
+    }
+
+    private Crawler.Page collections(Document doc, boolean jy, boolean featured) throws IOException {
+        Map<String, Crawler.Item> unique = new LinkedHashMap<>();
+        String selector = jy ? ".playlist-grid a.playlist-card[href]" : featured
+                ? ".entry-content a[href]" : ".series-item .series-item-title a[href]";
+        for (Element a : doc.select(selector)) {
+            String url = MemberHtml.httpUrl(a, "href");
+            if (!isCollection(source, url)) continue;
+            Element card = jy || featured ? a : a.closest(".series-item");
+            Element image = card.selectFirst(jy ? "img.hero-poster, img" : ".series-item-thumb img, img");
+            String title = jy ? a.select(".card-title").text() : a.text();
+            String id = URI.create(url).getPath().replaceFirst("/+$", "");
+            if (!title.isEmpty()) unique.put(id, new Crawler.Item(id, url, title, image == null ? "" : MemberHtml.imageUrl(image)));
+        }
+        if (unique.isEmpty()) throw new ListException(jy ? "未识别到专题影单" : "未识别到合辑");
+        return new Crawler.Page(new ArrayList<>(unique.values()), featured ? null
+                : next(doc, jy ? ".playlist-pagination" : ".pagination"));
+    }
+
+    private String next(Document doc, String selector) throws IOException {
+        Elements navigation = doc.select(selector + " a[href]");
         String next = null;
         for (Element a : navigation) {
             if (a.hasClass("next") || a.text().trim().equals("下一页")) {
-                next = MemberHtml.httpUrl(a, "href");
-                requireListAddress(next);
+                String link = MemberHtml.httpUrl(a, "href");
+                requireListAddress(link, true);
+                URI uri = URI.create(link);
+                URI first = URI.create(firstPage);
+                if (source == Source.JYHUI && !first.getPath().startsWith("/playlist/")) {
+                    next = nextJyPage(link);
+                } else {
+                    next = "https://" + source.host + uri.getRawPath()
+                            + (first.getRawQuery() == null ? "" : "?" + first.getRawQuery());
+                }
                 break;
             }
         }
-        return new Crawler.Page(new ArrayList<>(unique.values()), next);
+        return next;
     }
 
     private Crawler.Movie readDetail(Crawler.Item item, Document doc) throws IOException {
@@ -250,12 +359,50 @@ public final class MemberSite implements Crawler.Site {
         }
     }
 
+    private static String query(URI uri, String key) {
+        String query = uri.getRawQuery();
+        if (query == null) return "";
+        for (String pair : query.split("&")) {
+            if (!pair.startsWith(key + "=")) continue;
+            try {
+                return URLDecoder.decode(pair.substring(key.length() + 1), "UTF-8");
+            } catch (java.io.UnsupportedEncodingException impossible) {
+                throw new AssertionError(impossible);
+            }
+        }
+        return "";
+    }
+
+    // JY advertises ?paged=N but redirects to /page/N/?...&paged=N.
+    // Rebuild each cursor on the original list, never on the previous page's path.
+    private String nextJyPage(String link) throws IOException {
+        URI uri = URI.create(link);
+        String number = query(uri, "paged");
+        if (number.isEmpty()) number = uri.getRawPath().replaceFirst("^.*/page/", "").replaceFirst("/$", "");
+        if (!number.matches("[1-9][0-9]{0,6}")) throw new ListException("站点的下一页地址无效");
+        return firstPage + (firstPage.contains("?") ? "&" : "?") + "paged=" + number;
+    }
+
     private void requireListAddress(String url) throws IOException {
-        if (!source.allows(url)) throw new IOException("列表跳转离开了站点");
-        String path = URI.create(url).getRawPath().replaceFirst("/+$", "");
-        String feed = URI.create(firstPage).getRawPath().replaceFirst("/+$", "");
-        if (!path.equals(feed) && !(source == Source.BUGUTV && path.matches(Pattern.quote(feed) + "/page/[0-9]+"))) {
-            throw new IOException("列表跳转离开了当前分类");
+        requireListAddress(url, false);
+    }
+
+    private void requireListAddress(String url, boolean navigation) throws IOException {
+        if (!source.allows(url)) throw new ListException("列表跳转离开了站点");
+        URI uri = URI.create(url);
+        URI first = URI.create(firstPage);
+        String path = uri.getPath().replaceFirst("/+$", "");
+        String feed = first.getPath().replaceFirst("/+$", "");
+        if (!path.equals(feed) && !path.matches(Pattern.quote(feed) + "/page/[1-9][0-9]{0,6}"))
+            throw new ListException("列表跳转离开了当前分类");
+        for (String key : source == Source.JYHUI
+                ? new String[]{"type", "res_filter", "genre", "region", "special_category", "movie_year", "sort_by", "keyword"}
+                : new String[]{"order", "s"}) {
+            String value = query(uri, key);
+            // Some next links omit active filters. They are restored before the actual request.
+            if (navigation && value.isEmpty()) continue;
+            if (!value.equals(query(first, key))) throw new ListException(
+                    key.equals("keyword") || key.equals("s") ? "站点未保留搜索条件" : "列表跳转离开了当前分类");
         }
     }
 }

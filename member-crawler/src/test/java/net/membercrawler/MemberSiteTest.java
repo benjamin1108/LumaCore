@@ -129,6 +129,34 @@ public final class MemberSiteTest {
         check(rows.get(2).size.isEmpty() && rows.get(2).label.isEmpty());
     }
 
+    @org.junit.Test public void buguFilenameOutsideMemberCardBelongsToItsFirstMagnetOnly() throws IOException {
+        MemberSite site = site(MemberSite.Source.BUGUTV);
+        Crawler.Item item = new Crawler.Item("42", "https://www.bugutv.vip/42.html");
+        String filename = "Blade.Runner.2099.S01.2160p.AMZN.WEB-DL.DV.HDR10+.DDP5.1.Atmos.H265.MP4-BTM";
+        String prefix = "<article class=article-content id=post-42><h1 class=entry-title>剧集</h1><div class=entry-content>"
+                + "<p><strong>磁力链接下载：</strong></p><p><strong>4K Web 杜比视界</strong></p><p>"
+                + filename + "【53.50GB】<br></p>";
+        String inside = "<div class='ripay-content card mb-4'><div class=card-body><div>";
+        String end = "</div></div></div>";
+        String a = "<a href='" + URI_A + "'>" + URI_A + "</a>";
+        String b = "<a href='" + URI_B + "'>" + URI_B + "</a>";
+        String c = "<a href='" + URI_C + "'>" + URI_C + "</a>";
+        java.util.List<Crawler.Magnet> rows = site.parseDetail(item, item.url, prefix + inside + a + "<br>" + b
+                + end + "<p>Another.S02.1080p.mkv【17GB】</p>" + inside + c + end).releases;
+        check(rows.size() == 3);
+        check(rows.get(0).label.equals(filename) && rows.get(0).size.equals("53.50GB"));
+        check(rows.get(0).format.equals("2160p") && rows.get(0).uri.equals(URI_A));
+        check(rows.get(1).label.isEmpty() && rows.get(1).size.isEmpty());
+        check(rows.get(2).label.equals("Another.S02.1080p.mkv") && rows.get(2).size.equals("17GB"));
+        rows = site.parseDetail(item, item.url, prefix + inside + "Inside.S01E01.1080p【3GB】<br>" + a
+                + "<p>Inside.S01E02.1080p【4GB】<br>" + b + "</p>" + end).releases;
+        check(rows.get(0).label.equals("Inside.S01E01.1080p") && rows.get(1).size.equals("4GB"));
+        for (String gap : new String[]{"<hr>", "<p>口令：test.4K【7GB】</p>", "<p>推荐内容</p>", "<p></p>"}) {
+            Crawler.Magnet result = site.parseDetail(item, item.url, prefix + gap + inside + a + end).releases.get(0);
+            check(result.label.isEmpty() && result.size.isEmpty());
+        }
+    }
+
     @org.junit.Test public void malformedOrPrivateFieldsNeverBecomeLabels() throws IOException {
         for (String value : new String[]{"%E6%A", "%E6%B5", "https%3A%2F%2Fprivate.invalid%2Fcode",
                 "%E6%8F%90%E5%8F%96%E7%A0%81%3Aexample", "magnet%3A%3Fxt%3Dprivate", "pwd%3Dexample",
