@@ -1094,6 +1094,8 @@ public final class MainActivity extends Activity {
         }
         col.addView(themeRow, trLp);
 
+        col.addView(createPrefRow("配置服务器", "连接家庭配置中心，自动同步影片资料密钥和站点账号", "管理",
+                () -> startActivity(new Intent(this, ConfigServerActivity.class))));
         col.addView(createPrefRow("同步影视库", "检查已连接的片源，更新新增和已移除的文件", "立即同步", () -> {
             switchTab(TAB_HOME, false);
             if (posterWall != null) posterWall.syncNow();

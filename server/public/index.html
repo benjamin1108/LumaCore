@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>流光 · 配置中心</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <header><div class="brand"><svg width="34" height="34" viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="2.35" stroke-linecap="round" aria-hidden="true">
+    <rect x="2" y="2" width="32" height="32" rx="10"/><path d="M9 14c5-6 12 6 18 0M9 22c5-6 12 6 18 0"/></svg>
+    流光 <small>LUMA</small></div><span>配置中心</span><button class="sub" id="exit" hidden>退出管理</button></header>
+  <main>
+    <section id="auth">
+      <p class="eyebrow">LUMACORE / TV</p>
+      <h1>连接家里的电视</h1>
+      <p>在这里集中管理影片资料密钥和站点账号。首次配对时，请准备好电视上显示的八位数字。</p>
+      <form id="login"><label>管理密钥<input id="admin" type="password" autocomplete="current-password" placeholder="部署时生成的管理密钥" required></label>
+        <button class="primary">进入配置中心 <span aria-hidden="true">→</span></button></form>
+    </section>
+    <div id="dashboard" hidden>
+      <div class="heading"><div><h1>家庭配置</h1><p>在电视打开「设置 → 配置服务器」，填入下方地址。</p></div>
+        <button type="button" id="copy" class="sub" title="复制电视服务器地址"></button></div>
+      <div class="columns">
+        <aside>
+          <section id="pairCard"><h2>配对新电视</h2>
+            <p>请核对电视上的配对码，五分钟内有效。</p>
+            <form id="pair" autocomplete="off">
+              <label>电视配对码<input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="0000 0000" maxlength="9" required></label>
+              <label>设备名称<input id="deviceName" placeholder="如客厅电视，留空使用型号" maxlength="50"></label>
+              <label class="check" id="assignment" hidden><input type="checkbox" id="grant">仅向这台电视下发迅雷密码</label>
+              <button class="primary">确认配对</button>
+            </form>
+          </section>
+          <section><h2>已连接设备 <span id="count"></span></h2><div id="devices"></div>
+            <p class="note">撤销后停止下发。要移除已有账号，请在电视上退出对应服务。</p></section>
+        </aside>
+        <form id="profile" autocomplete="off">
+          <section><h2>影片资料</h2><p>留空保留原值。已保存的密钥不会回显。</p>
+            <div class="grid" id="keys"></div>
+            <details id="mirrors"><summary>自定义 TMDB 镜像</summary><p>仅使用可信的 HTTPS 主机。资料请求会携带 TMDB 密钥。</p><div class="grid" id="hosts"></div></details>
+          </section>
+          <section><h2>发现账号</h2><p>电视逐站验证，验证成功才替换旧账号。</p><div id="sites"></div></section>
+          <section><h2>网盘授权</h2><p>迅雷密码只发给一台指定电视，其他电视保留现有登录。重新登录同一账号可能让另一台下线。</p>
+            <div id="cloud"></div>
+            <label class="check"><input type="checkbox" id="xunlei">未连接迅雷时显示本机扫码入口</label>
+            <label class="check"><input type="checkbox" id="quark">未连接夸克时显示本机扫码入口</label></section>
+          <div class="save"><span>更新将在电视下次同步时生效</span><button class="primary">保存配置</button></div>
+        </form>
+      </div>
+    </div>
+  </main>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

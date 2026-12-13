@@ -36,6 +36,7 @@ public final class LumaApp extends Application {
                 if (visible++ == 0 && !reconfiguring) {
                     CloudLogin.foreground();
                     PosterAutoSync.sync(LumaApp.this, true);
+                    ConfigSync.foreground(LumaApp.this);
                 }
                 reconfiguring = false;
             }

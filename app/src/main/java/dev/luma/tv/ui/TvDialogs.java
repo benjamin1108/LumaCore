@@ -32,7 +32,7 @@ import okhttp3.HttpUrl;
  */
 public final class TvDialogs {
     public static final int NO_SELECTION = -1;
-    private enum InputKind { DEFAULT, STREAM, SUBTITLE_QUERY, TITLE_QUERY, YEAR, SECRET }
+    private enum InputKind { DEFAULT, STREAM, SERVER, SUBTITLE_QUERY, TITLE_QUERY, YEAR, SECRET }
 
     public interface OptionCallback {
         void onSelect(int index);
@@ -256,6 +256,11 @@ public final class TvDialogs {
                 passwordSecond, confirmLabel, callback, InputKind.DEFAULT);
     }
 
+    public static void showServerInput(Activity activity, String address, DualInputCallback callback) {
+        showDualInput(activity, null, "连接配置服务器", "输入域名或 HTTPS 地址", address,
+                null, null, false, "获取配对码", callback, InputKind.SERVER);
+    }
+
     public static void showStreamInput(Activity activity, DualInputCallback callback) {
         showDualInput(activity, "DIRECT STREAM · 网络串流直链", "播放并收藏网络视频直链",
                 "视频 URL（http / https）", "", "影片自定义标题（选填）", "", false,
@@ -327,7 +332,13 @@ public final class TvDialogs {
             if (dialog.getWindow() != null) dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         }
         boolean search = kind == InputKind.SUBTITLE_QUERY || kind == InputKind.TITLE_QUERY;
-        if (kind == InputKind.STREAM) {
+        if (kind == InputKind.SERVER) {
+            input1.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
+                    | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+            input1.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_FORCE_ASCII | privateImeFlags);
+            input1.setSaveEnabled(false);
+            input1.setSelectAllOnFocus(true);
+        } else if (kind == InputKind.STREAM) {
             input1.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI
                     | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
             input1.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_FORCE_ASCII);
@@ -419,7 +430,7 @@ public final class TvDialogs {
             btnOk.setId(View.generateViewId());
             input2.setNextFocusDownId(btnOk.getId());
         }
-        if (search || kind == InputKind.YEAR || kind == InputKind.SECRET) {
+        if (search || kind == InputKind.YEAR || kind == InputKind.SECRET || kind == InputKind.SERVER) {
             btnOk.setId(View.generateViewId());
             input1.setNextFocusDownId(btnOk.getId());
             input1.setOnEditorActionListener((v, action, event) -> {
@@ -436,7 +447,7 @@ public final class TvDialogs {
         }
 
         card.addView(actions);
-        if (search || kind == InputKind.YEAR || kind == InputKind.SECRET || passwordSecond) {
+        if (search || kind == InputKind.YEAR || kind == InputKind.SECRET || kind == InputKind.SERVER || passwordSecond) {
             // Floating TV keyboards cover the lower half without resizing the dialog window.
             FrameLayout.LayoutParams box = (FrameLayout.LayoutParams) card.getLayoutParams();
             box.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;

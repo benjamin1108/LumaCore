@@ -1,0 +1,8 @@
+.env*
+*.enc
+*.enc.*
+.luma-admin*
+data/
+private/
+*.pem
+*.key

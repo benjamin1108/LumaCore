@@ -82,7 +82,7 @@ public final class DiscoverySettingsActivity extends Activity {
                 }));
         for (Source site : Source.values()) rows.addView(siteRow(site));
         status = label(message, 25, theme.accent);
-        label("账号与密码仅在这台设备上加密保存，用于验证身份和更新登录状态。", 21, theme.textTertiary);
+        label("电视加密保存账号和密码。手动填写的账号不会上传到配置服务器。", 21, theme.textTertiary);
         View target = rows.findViewWithTag("pref:" + focused);
         if (target != null) target.requestFocus();
     }

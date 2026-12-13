@@ -39,6 +39,12 @@
         </activity>
 
         <activity
+            android:name=".ConfigServerActivity"
+            android:exported="false"
+            android:screenOrientation="landscape"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|uiMode" />
+
+        <activity
             android:name=".DiscoverySettingsActivity"
             android:exported="false"
             android:screenOrientation="landscape"

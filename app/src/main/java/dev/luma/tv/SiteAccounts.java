@@ -121,6 +121,10 @@ final class SiteAccounts {
 
     /** Verify an isolated candidate before replacing an existing account or session. */
     static void save(Context context, Source source, String name, String password) throws IOException {
+        save(context, source, name, password, false);
+    }
+
+    static void save(Context context, Source source, String name, String password, boolean provision) throws IOException {
         Slot slot = slots.get(source);
         synchronized (slot) {
             if (name != null && (name.isEmpty() || password.isEmpty())) throw new AccountException("请输入账号和密码");
@@ -134,11 +138,14 @@ final class SiteAccounts {
                 }
                 String scope = previous == null ? UUID.randomUUID().toString() : previous.getString("scope");
                 Session next = new Session(context, source, scope);
+                next.provisioning = provision;
                 next.verify(name, password, diagnostic);
+                next.provisioning = false;
                 diagnostic.stage = Stage.SAVE;
                 JSONObject record = new JSONObject().put("scope", scope).put("name", name).put("password", password);
                 next.persist(record);
                 slot.current = next;
+                if (provision) setEnabled(context, true);
                 prefs(context).edit().putString(source.id, scope).remove(source.id + ".verify")
                         .remove(source.id + ".failure").apply();
             } catch (IOException | RuntimeException | JSONException error) {
@@ -204,6 +211,7 @@ final class SiteAccounts {
         final Map<String, Cookie> cookies = new LinkedHashMap<>();
         boolean changed;
         boolean verifying;
+        boolean provisioning;
 
         Session(Context context, Source source, String scope) {
             this.app = context.getApplicationContext();
@@ -213,7 +221,7 @@ final class SiteAccounts {
         }
 
         void checkActive() throws IOException {
-            if (Thread.currentThread().isInterrupted() || !enabled(app)
+            if (Thread.currentThread().isInterrupted() || !enabled(app) && !(provisioning && verifying)
                     || !verifying && !scope.equals(scope(app, source))) throw new InterruptedIOException();
         }
 

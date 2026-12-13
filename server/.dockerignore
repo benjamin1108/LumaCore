@@ -1,0 +1,6 @@
+*
+!server.mjs
+!public/
+!public/index.html
+!public/app.js
+!public/style.css

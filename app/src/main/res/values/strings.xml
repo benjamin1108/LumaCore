@@ -1,4 +1,5 @@
 <resources>
+    <string name="config_server_invalid_address">请输入有效的 HTTPS 地址，不要包含账号、参数或密钥</string>
     <string name="discovery_search_heading">搜索「%1$s」</string>
     <string name="discovery_search_term">「%1$s」</string>
 </resources>
